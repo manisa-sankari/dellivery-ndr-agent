@@ -1,0 +1,10 @@
+.env
+data/*
+!data/.gitkeep
+*.zip
+*.db
+*.sqlite
+*.sqlite3
+__pycache__/
+.pytest_cache/
+.venv/
