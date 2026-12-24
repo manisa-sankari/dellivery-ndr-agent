@@ -6,6 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.agent.orchestrator import NDROrchestrator
+from app.agent.prompts import confirmation_prompt
 from app.agent.state_machine import ConversationStore
 from app.integrations import tms_client as t
 from app.integrations.write_store import WriteStore
@@ -201,6 +202,21 @@ def test_address_confirmation_does_not_duplicate_pincode_label(tmp_path):
     assert "Pincode: 560038" in replies[0]
     assert conv_store.get(rec.conversation_id)[0].state == ConversationState.AWAITING_CONFIRMATION
     assert not any(method == "POST" and path.endswith("/address") for method, path, _ in calls)
+
+
+def test_address_confirmation_removes_pincode_embedded_in_line1():
+    reply = confirmation_prompt(
+        Language.EN,
+        "address",
+        {
+            "line1": "Flat 302, Shanti Apartments, Pincode: 560038",
+            "landmark": "SBI ATM",
+            "pincode": "560038",
+        },
+    )
+
+    assert reply.count("Pincode:") == 1
+    assert reply.count("560038") == 1
 
 
 def test_address_issue_failed_writeback_does_not_claim_success(tmp_path):

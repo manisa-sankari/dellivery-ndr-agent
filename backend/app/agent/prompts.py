@@ -1,7 +1,22 @@
 """Multilingual response templates and LLM system prompt (no PII translation)."""
 from __future__ import annotations
 
+import re
+
 from app.models.conversation import Language
+
+
+def _address_line_without_pincode(line1: str) -> str:
+    line = re.sub(
+        r"\bpincode\b\s*[:\-]?\s*(?:\d{5,6})?",
+        "",
+        line1,
+        flags=re.IGNORECASE,
+    )
+    line = re.sub(r"\s*,\s*", ", ", line)
+    line = re.sub(r"(?:,\s*){2,}", ", ", line)
+    return line.strip(" ,.-:")
+
 
 LLM_SYSTEM_PROMPT = """You are an intent and slot extraction assistant for Dellivery NDR (non-delivery) resolution.
 Return ONLY valid JSON matching the ExtractedIntent schema.
@@ -150,6 +165,7 @@ def confirmation_prompt(lang: Language, action: str, data: dict) -> str:
         })
     if action == "address":
         line1, landmark, pincode = data["line1"], data["landmark"], data["pincode"]
+        line1 = _address_line_without_pincode(line1)
         return _pick(lang, {
             Language.EN: f"Please confirm address update to: {line1}, Landmark: {landmark}, Pincode: {pincode}. Reply Yes to confirm.",
             Language.HI: f"कृपया पता अपडेट की पुष्टि करें: {line1}, लैंडमार्क: {landmark}, पिनकोड: {pincode}। पुष्टि के लिए हाँ लिखें।",
