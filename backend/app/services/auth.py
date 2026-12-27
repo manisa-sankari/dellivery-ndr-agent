@@ -15,6 +15,7 @@ class AuthenticatedPrincipal:
     subject: str
     tenant_id: str
     roles: tuple[str, ...] = ()
+    token_use: str | None = None
 
 
 def verify_access_token(
@@ -24,6 +25,7 @@ def verify_access_token(
     issuer: str,
     audience: str,
     reject_local_demo_tokens: bool = False,
+    reject_public_demo_tokens: bool = False,
 ) -> AuthenticatedPrincipal:
     if len(secret.encode("utf-8")) < 32:
         raise TokenVerificationError("authentication is not configured")
@@ -44,7 +46,10 @@ def verify_access_token(
     except InvalidTokenError as exc:
         raise TokenVerificationError("invalid token") from exc
 
-    if reject_local_demo_tokens and claims.get("token_use") == "local_demo":
+    token_use = claims.get("token_use")
+    if reject_local_demo_tokens and token_use == "local_demo":
+        raise TokenVerificationError("invalid token")
+    if reject_public_demo_tokens and token_use == "public_demo":
         raise TokenVerificationError("invalid token")
 
     subject = claims.get("sub")
@@ -54,6 +59,8 @@ def verify_access_token(
         raise TokenVerificationError("invalid token")
     if not isinstance(tenant_id, str) or not tenant_id.strip():
         raise TokenVerificationError("invalid token")
+    if token_use == "public_demo" and tenant_id != "local-demo":
+        raise TokenVerificationError("invalid token")
     if not isinstance(roles_claim, list) or not all(
         isinstance(role, str) and role.strip() for role in roles_claim
     ):
@@ -62,4 +69,5 @@ def verify_access_token(
         subject=subject,
         tenant_id=tenant_id,
         roles=tuple(sorted(set(roles_claim))),
+        token_use=token_use if isinstance(token_use, str) else None,
     )

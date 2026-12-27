@@ -5,6 +5,7 @@ import CaseDetailPage from "./pages/CaseDetailPage";
 import ConnectPage from "./pages/ConnectPage";
 import ConversationDetailPage from "./pages/ConversationDetailPage";
 import ConversationExplorerPage from "./pages/ConversationExplorerPage";
+import CustomerChatPage from "./pages/CustomerChatPage";
 import DashboardPage from "./pages/DashboardPage";
 import NdrDetailPage from "./pages/NdrDetailPage";
 import NdrPage from "./pages/NdrPage";
@@ -21,6 +22,7 @@ export default function App() {
       <Route element={<RequireAuth />}>
         <Route element={<AppShell />}>
           <Route index element={<DashboardPage />} />
+          <Route path="/chat" element={<CustomerChatPage />} />
           <Route path="/conversations" element={<ConversationExplorerPage />} />
           <Route path="/conversations/:conversationId" element={<ConversationDetailPage />} />
           <Route path="/ndrs" element={<NdrPage />} />

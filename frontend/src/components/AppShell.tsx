@@ -3,14 +3,28 @@ import { useAuth } from "../auth/AuthContext";
 
 const navigation = [
   { to: "/", label: "Overview", icon: "▦", end: true },
+  { to: "/chat", label: "Customer chat", icon: "✉", end: false },
   { to: "/conversations", label: "Conversations", icon: "▣", end: false },
   { to: "/ndrs", label: "NDR events", icon: "◷", end: false },
   { to: "/queue", label: "Operations queue", icon: "▤", end: false },
 ];
 
+function isPublicDemoToken(token: string | null): boolean {
+  if (!token) return false;
+  try {
+    const parts = token.split(".");
+    if (parts.length !== 3) return false;
+    const payload = JSON.parse(atob(parts[1].replace(/-/g, "+").replace(/_/g, "/")));
+    return payload?.token_use === "public_demo";
+  } catch {
+    return false;
+  }
+}
+
 export default function AppShell() {
-  const { disconnect } = useAuth();
+  const { token, disconnect } = useAuth();
   const navigate = useNavigate();
+  const publicDemo = isPublicDemoToken(token);
 
   function signOut() {
     disconnect();
@@ -65,9 +79,16 @@ export default function AppShell() {
             <span className="text-brand">◆</span> dellivery <span className="text-muted">/ Ops</span>
           </div>
           <div className="hidden text-sm text-muted lg:block">NDR operations workspace</div>
-          <div className="flex items-center gap-2">
-            <span className="h-2 w-2 rounded-full bg-emerald-500" />
-            <span className="text-xs font-medium text-slate-600">Access token in memory</span>
+          <div className="flex items-center gap-3">
+            {publicDemo && (
+              <span className="rounded-full border border-amber-200 bg-amber-50 px-3 py-1 text-xs font-semibold text-amber-900">
+                Synthetic Demo Mode
+              </span>
+            )}
+            <div className="flex items-center gap-2">
+              <span className="h-2 w-2 rounded-full bg-emerald-500" />
+              <span className="text-xs font-medium text-slate-600">Access token in memory</span>
+            </div>
           </div>
         </header>
         <nav aria-label="Mobile navigation" className="flex gap-2 overflow-x-auto border-b border-line bg-white px-4 py-2 lg:hidden">

@@ -73,3 +73,33 @@ export const api = {
       onUnauthorized,
     ),
 };
+
+export type PublicDemoSessionResponse = {
+  access_token: string;
+  token_type: string;
+  expires_in: number;
+  tenant_id: string;
+  mode: string;
+};
+
+export async function createPublicDemoSession(): Promise<PublicDemoSessionResponse> {
+  let response: Response;
+  try {
+    response = await fetch(`${apiBaseUrl}/api/demo/session`, {
+      method: "POST",
+      headers: { Accept: "application/json" },
+    });
+  } catch {
+    throw new ApiError("Could not reach the API. Check the server and API URL.", 0);
+  }
+  if (response.status === 404) {
+    throw new ApiError("Public demo access is not enabled on this deployment.", 404);
+  }
+  if (response.status === 429) {
+    throw new ApiError("Too many demo session requests. Please wait a minute and try again.", 429);
+  }
+  if (!response.ok) {
+    throw new ApiError("Unable to start a public demo session right now.", response.status);
+  }
+  return (await response.json()) as PublicDemoSessionResponse;
+}

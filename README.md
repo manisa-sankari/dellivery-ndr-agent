@@ -425,6 +425,7 @@ A single Render Free Web Service (`render.yaml`, `plan: free`, zero paid resourc
   - `APP_ENV=production`
   - `MOCK_TMS_MODE=true` (enforces in-memory `LocalMockTMSAdapter` + `RecordingMessagingAdapter`; zero external TMS writes or real customer messages)
   - `MOCK_TMS_TENANT_ID=local-demo`
+  - `PUBLIC_DEMO_ENABLED=true` (enables rate-limited `POST /api/demo/session` issuing short-lived `local-demo` JWTs for hackathon judges; disabled by default)
   - `NDR_DB_PATH=/tmp/ndr_agent.db`
   - `NDR_POLLING_ENABLED=false`
   - `REMINDER_SCHEDULER_ENABLED=false`
@@ -443,3 +444,13 @@ $token = & .\.venv\Scripts\python.exe scripts\generate_demo_token.py --expires-i
 Set-Clipboard -Value $token
 ```
 Paste the token into the deployed dashboard's token input.
+
+### Using the Customer Chat & Operations Dashboard on Render Free
+
+1. Open your deployed Render URL and click **Enter Public Demo** (no manual JWT generation needed when `PUBLIC_DEMO_ENABLED=true`; or paste an operator JWT).
+2. **Overview (`/`) & NDR Events (`/ndrs`):** Confirm the 12 synthetic demo shipments (`SYNTH-AWB-001`–`SYNTH-AWB-012`) are seeded.
+3. **Customer Chat (`/chat`):**
+   - **Customer Unavailable (`SYNTH-AWB-001`):** Click *Start conversation*, reply `Tomorrow evening`, then `Yes` to simulate a re-attempt write.
+   - **Address Issue (`SYNTH-AWB-005`):** Click *Start conversation*, reply `Flat 42, Demo Park, near City Library, 560038`, then `Tomorrow morning`, then `Yes` to simulate both address and re-attempt writes.
+   - **Wrong Order Escalation (`SYNTH-AWB-009`):** Click *Start conversation*, reply `I never ordered this!` — it escalates to **Operations queue (`/queue`)** without writing RTO.
+4. **Operations Queue (`/queue`) & Conversations (`/conversations`):** Claim the escalated case, add an internal note, and resolve it with an explicit outcome.

@@ -159,3 +159,78 @@ def test_render_synthetic_demo_fixture_seeds_idempotently_across_restarts(tmp_pa
         m2 = client2.get("/api/ops/metrics", headers=headers).json()
         assert m2["ndr_event_count"] == 12
         assert m2["conversation_count"] == 12
+
+
+def test_render_synthetic_demo_end_to_end_flows(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta
+    from app.integrations.tms_client import IST
+
+    secret = "render-prod-secret-at-least-32-bytes-long"
+    db_path = tmp_path / "render_flows.db"
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("MOCK_TMS_MODE", "true")
+    monkeypatch.setenv("MOCK_TMS_TENANT_ID", "local-demo")
+    monkeypatch.setenv("NDR_POLLING_ENABLED", "false")
+    monkeypatch.setenv("REMINDER_SCHEDULER_ENABLED", "false")
+    monkeypatch.setenv("API_AUTH_SECRET", secret)
+    monkeypatch.delenv("LOCAL_DEMO_TMS_FIXTURE", raising=False)
+
+    def forbidden_tms(*args, **kwargs):
+        raise AssertionError("real TMSClient must never be constructed in MOCK_TMS_MODE")
+
+    monkeypatch.setattr(TMSClient, "__init__", forbidden_tms)
+
+    today_ist = datetime.now(IST).date()
+    valid_day = today_ist + timedelta(days=1)
+    if valid_day.weekday() == 6:
+        valid_day += timedelta(days=1)
+
+    headers = {"Authorization": f"Bearer {_prod_token(secret)}"}
+
+    with TestClient(create_app(db_path=db_path)) as client:
+        # 1. CUSTOMER_NOT_REACHABLE -> date + slot -> confirm -> simulated reattempt
+        c1 = client.post("/api/eval/conversations", json={"awb": "SYNTH-AWB-001"}, headers=headers)
+        assert c1.status_code == 200
+        cid1 = c1.json()["conversation_id"]
+        r1 = client.post(
+            f"/api/eval/conversations/{cid1}/messages",
+            json={"text": f"{valid_day.isoformat()} evening"},
+            headers=headers,
+        )
+        assert "confirm" in r1.json()["messages"][0]["text"].lower()
+        r1_ok = client.post(f"/api/eval/conversations/{cid1}/messages", json={"text": "Yes"}, headers=headers)
+        assert "scheduled" in r1_ok.json()["messages"][0]["text"].lower()
+        assert "LOCAL DEMO SIMULATION" in r1_ok.json()["messages"][0]["text"]
+
+        # 2. ADDRESS_ISSUE -> address + landmark + pincode -> date + slot -> confirm -> simulated writes
+        c2 = client.post("/api/eval/conversations", json={"awb": "SYNTH-AWB-005"}, headers=headers)
+        assert c2.status_code == 200
+        cid2 = c2.json()["conversation_id"]
+        r2a = client.post(
+            f"/api/eval/conversations/{cid2}/messages",
+            json={"text": "Flat 42, Demo Park, near City Library, 560038"},
+            headers=headers,
+        )
+        assert "date" in r2a.json()["messages"][0]["text"].lower()
+        r2b = client.post(
+            f"/api/eval/conversations/{cid2}/messages",
+            json={"text": f"{valid_day.isoformat()} morning"},
+            headers=headers,
+        )
+        assert "confirm" in r2b.json()["messages"][0]["text"].lower()
+        r2_ok = client.post(f"/api/eval/conversations/{cid2}/messages", json={"text": "Yes"}, headers=headers)
+        assert "address" in r2_ok.json()["messages"][0]["text"].lower()
+        assert "re-attempt" in r2_ok.json()["messages"][0]["text"].lower()
+
+        # 3. Wrong-order dispute -> escalates to operator queue without RTO write
+        c3 = client.post("/api/eval/conversations", json={"awb": "SYNTH-AWB-009"}, headers=headers)
+        assert c3.status_code == 200
+        cid3 = c3.json()["conversation_id"]
+        r3 = client.post(
+            f"/api/eval/conversations/{cid3}/messages",
+            json={"text": "I never ordered this!"},
+            headers=headers,
+        )
+        assert "escalated" in r3.json()["messages"][0]["text"].lower()
+        cases = client.get("/api/ops/cases?status=pending", headers=headers).json()["cases"]
+        assert any(case["conversation_id"] == cid3 for case in cases)

@@ -4,10 +4,15 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import threading
+import time
+from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
 from typing import Literal
+
+import jwt
 
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -277,6 +282,32 @@ def create_app(
                 if fixture_path.is_file()
                 else LocalMockTMSAdapter.empty()
             )
+    public_demo_value = os.getenv("PUBLIC_DEMO_ENABLED", "false").strip().lower()
+    if public_demo_value not in {"true", "false", "1", "0", "yes", "no"}:
+        raise ValueError("PUBLIC_DEMO_ENABLED must be a boolean")
+    public_demo_enabled = public_demo_value in {"true", "1", "yes"}
+    if public_demo_enabled and not mock_tms_mode:
+        raise ValueError("PUBLIC_DEMO_ENABLED=true requires APP_ENV=production and MOCK_TMS_MODE=true")
+    if public_demo_enabled and mock_tenant_id != "local-demo":
+        raise ValueError("PUBLIC_DEMO_ENABLED=true requires MOCK_TMS_TENANT_ID=local-demo")
+
+    try:
+        public_demo_ttl_seconds = int(os.getenv("PUBLIC_DEMO_TOKEN_TTL_SECONDS", "1800"))
+    except ValueError as exc:
+        raise ValueError("PUBLIC_DEMO_TOKEN_TTL_SECONDS must be an integer") from exc
+    if not 60 <= public_demo_ttl_seconds <= 3600:
+        raise ValueError("PUBLIC_DEMO_TOKEN_TTL_SECONDS must be between 60 and 3600")
+
+    try:
+        public_demo_rate_limit = int(os.getenv("PUBLIC_DEMO_RATE_LIMIT_PER_MINUTE", "10"))
+    except ValueError as exc:
+        raise ValueError("PUBLIC_DEMO_RATE_LIMIT_PER_MINUTE must be an integer") from exc
+    if public_demo_rate_limit < 1:
+        raise ValueError("PUBLIC_DEMO_RATE_LIMIT_PER_MINUTE must be at least 1")
+
+    demo_rate_lock = threading.Lock()
+    demo_rate_buckets: dict[str, deque[float]] = defaultdict(deque)
+
     scheduler_value = os.getenv("REMINDER_SCHEDULER_ENABLED", "true").strip().lower()
     if scheduler_value not in {"true", "false", "1", "0", "yes", "no"}:
         raise ValueError("REMINDER_SCHEDULER_ENABLED must be a boolean")
@@ -333,6 +364,7 @@ def create_app(
                 issuer=issuer,
                 audience=audience,
                 reject_local_demo_tokens=app_environment == "production",
+                reject_public_demo_tokens=not (public_demo_enabled and mock_tms_mode),
             )
         except TokenVerificationError as exc:
             raise HTTPException(
@@ -353,7 +385,15 @@ def create_app(
     ) -> AuthenticatedPrincipal:
         if app_environment not in {"production", "local_demo"}:
             raise HTTPException(status_code=404, detail="not found")
-        if "operator" not in principal.roles:
+        is_full_operator = "operator" in principal.roles
+        is_public_demo_operator = (
+            public_demo_enabled
+            and mock_tms_mode
+            and principal.token_use == "public_demo"
+            and principal.tenant_id == "local-demo"
+            and "demo_operator" in principal.roles
+        )
+        if not (is_full_operator or is_public_demo_operator):
             raise HTTPException(status_code=403, detail="operator role required")
         return principal
 
@@ -550,6 +590,55 @@ def create_app(
     @application.get("/health")
     def health() -> dict:
         return {"status": "ok"}
+
+    @application.post("/api/demo/session")
+    def create_public_demo_session(request: Request) -> dict:
+        if not public_demo_enabled:
+            raise HTTPException(status_code=404, detail="not found")
+        if not resolved_auth_secret or len(resolved_auth_secret.encode("utf-8")) < 32:
+            raise HTTPException(status_code=503, detail="API authentication is not configured")
+
+        forwarded = request.headers.get("x-forwarded-for", "")
+        client_ip = (
+            forwarded.split(",")[0].strip()
+            if forwarded.strip()
+            else (request.client.host if request.client else "unknown")
+        )
+        now = time.monotonic()
+        with demo_rate_lock:
+            bucket = demo_rate_buckets[client_ip]
+            while bucket and now - bucket[0] >= 60.0:
+                bucket.popleft()
+            if len(bucket) >= public_demo_rate_limit:
+                retry_after = max(1, int(60.0 - (now - bucket[0])) + 1)
+                raise HTTPException(
+                    status_code=429,
+                    detail="Too many demo session requests. Please try again shortly.",
+                    headers={"Retry-After": str(retry_after)},
+                )
+            bucket.append(now)
+
+        token = jwt.encode(
+            {
+                "exp": int(time.time()) + public_demo_ttl_seconds,
+                "iss": issuer,
+                "aud": audience,
+                "sub": "public-demo-visitor",
+                "tenant_id": "local-demo",
+                "roles": ["demo_operator"],
+                "scope": "public_demo",
+                "token_use": "public_demo",
+            },
+            resolved_auth_secret,
+            algorithm="HS256",
+        )
+        return {
+            "access_token": token,
+            "token_type": "bearer",
+            "expires_in": public_demo_ttl_seconds,
+            "tenant_id": "local-demo",
+            "mode": "public_demo",
+        }
 
     @application.get("/api/ops/ndr-intake")
     def ndr_intake_status(

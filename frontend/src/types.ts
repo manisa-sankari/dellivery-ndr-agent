@@ -134,3 +134,16 @@ export type ConversationDetail = ConversationSummary & {
     operator_instruction: string | null;
   };
 };
+
+export type EvalMessageText = {
+  text: string;
+};
+
+export type EvalCreateConversationResponse = {
+  conversation_id: string;
+  messages: EvalMessageText[];
+};
+
+export type EvalSendMessageResponse = {
+  messages: EvalMessageText[];
+};
