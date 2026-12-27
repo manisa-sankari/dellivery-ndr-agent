@@ -75,6 +75,7 @@ def test_uncertain_write_blocks_duplicate_post_and_can_verify_by_read(tmp_path):
     with pytest.raises(t.UncertainWriteError):
         c1.opt_out("AWB2", intent_id="intent-3")
 
+    assert calls == ["POST"]
     rec = store1.get_by_intent("intent-3", "AWB2", "opt-out")
     assert rec.write_status == "uncertain"
     assert rec.retry_status == "exhausted"
@@ -101,6 +102,61 @@ def test_uncertain_write_blocks_duplicate_post_and_can_verify_by_read(tmp_path):
     assert post_calls == ["GET"]
     assert store2.get_by_intent("intent-3", "AWB2", "opt-out").write_status == "succeeded"
     store2.close()
+
+
+def test_pending_outbox_entry_after_restart_is_recovered_as_uncertain(tmp_path):
+    db_path = tmp_path / "outbox.db"
+    key = t.idempotency_key("AWB5", "opt-out", {}, "intent-6")
+    store1 = WriteStore(db_path)
+    record = store1.record_pending("intent-6", "AWB5", "opt-out", key)
+    assert record.created_now is True
+    store1.close()
+
+    calls = []
+
+    def handler(request):
+        calls.append(request.method)
+        return httpx.Response(200, json={"ok": True})
+
+    store2 = WriteStore(db_path)
+    client = t.TMSClient(
+        "test-key",
+        "https://tms.test",
+        transport=httpx.MockTransport(handler),
+        write_store=store2,
+    )
+    with pytest.raises(t.UncertainWriteError):
+        client.opt_out("AWB5", intent_id="intent-6")
+
+    recovered = store2.get_by_intent("intent-6", "AWB5", "opt-out")
+    assert calls == []
+    assert recovered.write_status == "uncertain"
+    assert recovered.last_error == "pending_write_recovered_after_restart"
+    store2.close()
+
+
+def test_server_error_write_is_uncertain_and_never_blindly_retried(tmp_path):
+    store = WriteStore(tmp_path / "outbox.db")
+    calls = []
+
+    def handler(request):
+        calls.append(request.method)
+        return httpx.Response(500, json={"error": "temporary"})
+
+    client = t.TMSClient(
+        "test-key",
+        "https://tms.test",
+        max_retries=3,
+        transport=httpx.MockTransport(handler),
+        write_store=store,
+    )
+    with pytest.raises(t.UncertainWriteError):
+        client.opt_out("AWB4", intent_id="intent-5")
+
+    record = store.get_by_intent("intent-5", "AWB4", "opt-out")
+    assert calls == ["POST"]
+    assert record.write_status == "uncertain"
+    store.close()
 
 
 def test_permanent_failure_records_failed_status():

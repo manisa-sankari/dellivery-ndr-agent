@@ -18,13 +18,15 @@ def _address_line_without_pincode(line1: str) -> str:
     return line.strip(" ,.-:")
 
 
-LLM_SYSTEM_PROMPT = """You are an intent and slot extraction assistant for Dellivery NDR (non-delivery) resolution.
+LLM_SYSTEM_PROMPT = """You are an intent consistency reviewer for Dellivery NDR (non-delivery) resolution.
+The user message contains only allowlisted structured fields produced by the deterministic extractor.
+It never contains the customer's message, address, landmark, pincode, name, phone, AWB, or other identifier.
 Return ONLY valid JSON matching the ExtractedIntent schema.
 Rules:
-- Never invent or execute TMS API calls.
+- Confirm only the supplied deterministic intent; do not change it or infer missing customer details.
+- Never invent dates, slots, addresses, landmarks, pincodes, identifiers, or TMS API calls.
 - Never promise discounts, refunds, compensation, or free delivery.
-- Preserve exact addresses, landmarks, AWBs, and pincodes without translating them.
-- Detect language accurately among: en, hi, hinglish, ta.
+- Use only the supplied language and structured field indicators.
 - Valid intents: schedule_reattempt, correct_address, add_landmark, switch_to_prepaid, refuse_order, request_human, opt_out, abusive_or_off_topic, unclear.
 """
 
@@ -163,6 +165,32 @@ def confirmation_prompt(lang: Language, action: str, data: dict) -> str:
             Language.HINGLISH: f"Please confirm karein: {day} ({slot}) ko re-attempt schedule karein? Confirm karne ke liye Yes/Haan likhein.",
             Language.TA: f"தயவுசெய்து உறுதிப்படுத்தவும்: {day} ({slot}) அன்று மறு டெலிவரி பதிவு செய்யலாமா? உறுதிப்படுத்த ஆம் (Yes) எனப் பதிலளிக்கவும்.",
         })
+    if action == "address_and_reattempt":
+        line1, landmark, pincode = data["line1"], data["landmark"], data["pincode"]
+        line1 = _address_line_without_pincode(line1)
+        day, slot = data["date"], data["slot"]
+        return _pick(lang, {
+            Language.EN: (
+                f"Please confirm the corrected address: {line1}, Landmark: {landmark}, "
+                f"Pincode: {pincode}; and a delivery re-attempt on {day} ({slot}). "
+                "Reply Yes to confirm both actions."
+            ),
+            Language.HI: (
+                f"कृपया सुधारे गए पते की पुष्टि करें: {line1}, लैंडमार्क: {landmark}, "
+                f"पिनकोड: {pincode}; और {day} ({slot}) को दोबारा डिलीवरी की। "
+                "दोनों कार्यों की पुष्टि के लिए हाँ लिखें।"
+            ),
+            Language.HINGLISH: (
+                f"Please corrected address confirm karein: {line1}, Landmark: {landmark}, "
+                f"Pincode: {pincode}; aur {day} ({slot}) ko re-attempt. "
+                "Dono actions confirm karne ke liye Yes/Haan likhein."
+            ),
+            Language.TA: (
+                f"திருத்தப்பட்ட முகவரியை உறுதிப்படுத்தவும்: {line1}, அடையாளம்: {landmark}, "
+                f"பின்கோடு: {pincode}; மேலும் {day} ({slot}) அன்று மறு டெலிவரி. "
+                "இரண்டு செயல்களையும் உறுதிப்படுத்த ஆம் (Yes) எனப் பதிலளிக்கவும்."
+            ),
+        })
     if action == "address":
         line1, landmark, pincode = data["line1"], data["landmark"], data["pincode"]
         line1 = _address_line_without_pincode(line1)
@@ -188,7 +216,57 @@ def confirmation_prompt(lang: Language, action: str, data: dict) -> str:
     })
 
 
+def partial_writeback_message(
+    lang: Language,
+    *,
+    address_succeeded: bool,
+    address_uncertain: bool,
+    reattempt_uncertain: bool,
+) -> str:
+    if not address_succeeded:
+        message = (
+            "We could not confirm the address update, so no delivery re-attempt was submitted. "
+            "Our support team will review this before proceeding."
+        )
+    elif reattempt_uncertain:
+        message = (
+            "The address update was accepted, but the delivery re-attempt outcome is uncertain. "
+            "Our support team must verify it before retrying."
+        )
+    else:
+        message = (
+            "The address update was accepted, but the delivery re-attempt could not be scheduled. "
+            "Our support team will review both actions before proceeding."
+        )
+    if lang == Language.HI:
+        if not address_succeeded:
+            return "पता अपडेट की पुष्टि नहीं हो सकी, इसलिए दोबारा डिलीवरी नहीं भेजी गई। आगे बढ़ने से पहले सहायता टीम इसकी समीक्षा करेगी।"
+        if reattempt_uncertain:
+            return "पता अपडेट स्वीकार हुआ, लेकिन दोबारा डिलीवरी का परिणाम स्पष्ट नहीं है। दोबारा प्रयास से पहले सहायता टीम इसकी जांच करेगी।"
+        return "पता अपडेट स्वीकार हुआ, लेकिन दोबारा डिलीवरी शेड्यूल नहीं हो सकी। आगे बढ़ने से पहले सहायता टीम दोनों कार्यों की समीक्षा करेगी।"
+    if lang == Language.HINGLISH:
+        if not address_succeeded:
+            return "Address update confirm nahi hua, isliye re-attempt submit nahi kiya gaya. Aage badhne se pehle support team review karegi."
+        if reattempt_uncertain:
+            return "Address update accept hua, lekin re-attempt ka result uncertain hai. Retry se pehle support team verify karegi."
+        return "Address update accept hua, lekin re-attempt schedule nahi ho saka. Support team aage badhne se pehle dono actions review karegi."
+    if lang == Language.TA:
+        if not address_succeeded:
+            return "முகவரி புதுப்பிப்பு உறுதியாகவில்லை; எனவே மறு டெலிவரி சமர்ப்பிக்கப்படவில்லை. தொடர்வதற்கு முன் உதவி குழு இதை ஆய்வு செய்யும்."
+        if reattempt_uncertain:
+            return "முகவரி புதுப்பிப்பு ஏற்கப்பட்டது, ஆனால் மறு டெலிவரி முடிவு உறுதியற்றது. மீண்டும் முயற்சிக்கும் முன் உதவி குழு சரிபார்க்கும்."
+        return "முகவரி புதுப்பிப்பு ஏற்கப்பட்டது, ஆனால் மறு டெலிவரி திட்டமிடப்படவில்லை. தொடர்வதற்கு முன் உதவி குழு இரண்டையும் ஆய்வு செய்யும்."
+    return message
+
+
 def writeback_success_message(lang: Language, action: str) -> str:
+    if action == "address_and_reattempt":
+        return _pick(lang, {
+            Language.EN: "The corrected address and delivery re-attempt were both accepted. Thank you!",
+            Language.HI: "सुधारा गया पता और दोबारा डिलीवरी, दोनों स्वीकार हो गए हैं। धन्यवाद!",
+            Language.HINGLISH: "Corrected address aur re-attempt, dono accept ho gaye hain. Thank you!",
+            Language.TA: "திருத்தப்பட்ட முகவரியும் மறு டெலிவரியும் ஏற்கப்பட்டுள்ளன. நன்றி!",
+        })
     if action == "reattempt":
         return _pick(lang, {
             Language.EN: "Your re-attempt has been scheduled. Thank you!",
@@ -289,4 +367,13 @@ def reminder_message(lang: Language) -> str:
         Language.HI: "अनुस्मारक: कृपया अपनी लंबित डिलीवरी के लिए अपनी पसंद बताएं ताकि हम ऑर्डर रिटर्न होने से पहले मदद कर सकें। बंद करने के लिए STOP लिखें।",
         Language.HINGLISH: "Gentle reminder: please apni pending delivery ke liye reply karein taaki return hone se pehle hum help kar sakein. Opt-out ke liye STOP likhein.",
         Language.TA: "நினைவூட்டல்: உங்கள் ஆர்டர் ரிட்டர்ன் ஆவதற்கு முன் உதவ, தயவுசெய்து உங்கள் விருப்பத்தைப் பதிலளிக்கவும். நிறுத்த STOP என அனுப்பவும்.",
+    })
+
+
+def completed_conversation_message(lang: Language) -> str:
+    return _pick(lang, {
+        Language.EN: "This delivery request has already been processed. If you need any further changes, please start a new request or contact our NDR support team.",
+        Language.HI: "इस डिलीवरी का अनुरोध पहले ही अपडेट किया जा चुका है। यदि आपको कोई और बदलाव चाहिए, तो कृपया नया अनुरोध शुरू करें या हमारी सपोर्ट टीम से संपर्क करें।",
+        Language.HINGLISH: "Is delivery ka request pehle hi update ho chuka hai. Agar aapko koi aur change chahiye toh please naya request start karein ya hamari support team se contact karein.",
+        Language.TA: "இந்த டெலிவரி கோரிக்கை ஏற்கனவே புதுப்பிக்கப்பட்டுள்ளது. மேலும் மாற்றங்கள் தேவைப்பட்டால், புதிய கோரிக்கையைத் தொடங்கவும் அல்லது எங்கள் உதவி குழுவைத் தொடர்பு கொள்ளவும்.",
     })

@@ -6,15 +6,24 @@ import logging
 import os
 import re
 from datetime import date, datetime, timedelta
+from typing import Literal
 
 import httpx
 
 from app.agent.prompts import LLM_SYSTEM_PROMPT
 from app.integrations.tms_client import IST
 from app.models.conversation import AddressFields, ExtractedIntent, IntentType, Language
-from app.services.pii_masking import mask_pii
 
 log = logging.getLogger("ndr.intent")
+
+_SAFE_LLM_REASON_CODES = frozenset({
+    "CUSTOMER_NOT_REACHABLE",
+    "ADDRESS_ISSUE",
+    "FUTURE_DELIVERY_REQUESTED",
+    "CUSTOMER_REFUSED",
+    "COD_NOT_READY",
+})
+_SAFE_LLM_MISSING_FIELDS = frozenset({"date", "slot", "line1", "landmark", "pincode"})
 
 _DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
 _TAMIL_RE = re.compile(r"[\u0B80-\u0BFF]")
@@ -29,9 +38,14 @@ _HINGLISH_WORDS = frozenset({
 })
 
 _STOP_PATTERNS = (
-    r"\bstop\b", r"\bunsubscribe\b", r"\bopt[\s-]?out\b",
-    r"\bband\s+kar(?:o|do)?\b", r"\bmat\s+bhejo\b", r"\bmessage\s+mat\b",
-    r"रोको", r"बंद\s*करो", r"मैसेज\s*मत", r"நிறுத்து", r"மெசேஜ்\s*வேண்டாம்",
+    r"^\s*(?:please\s+)?(?:stop|unsubscribe|opt[\s-]?out)\s*[.!]*$",
+    r"\b(?:please\s+)?stop\s+(?:sending|messaging|contacting|calling|texting)\b",
+    r"\b(?:do not|don't|dont)\s+(?:send|message|contact|call)\s+me\b",
+    r"\bi\s+(?:want|would like)\s+to\s+(?:opt[\s-]?out|unsubscribe)\b",
+    r"\bmessage\s+mat\b",
+    r"मैसेज\s*मत",
+    r"^\s*(?:band\s+kar(?:o|do)?|रोको|बंद\s*करो|நிறுத்து)\s*[.!]*$",
+    r"மெசேஜ்\s*வேண்டாம்",
 )
 
 _ABUSIVE_WORDS = (
@@ -55,6 +69,7 @@ _HUMAN_DISPUTE_WORDS = (
     "human", "agent", "manager", "supervisor", "support", "representative",
     "customer care", "talk to someone", "real person", "never ordered",
     "didn't order", "did not order", "not my order", "didn t order",
+    "wrong order", "wrong item", "received the wrong",
     "maine order nahi", "mera order nahi", "गलत ऑर्डर", "मैंने ऑर्डर नहीं किया",
     "कस्टमर केयर", "एजेंट", "நான் ஆர்டர் செய்யவில்லை", "ஆள்", "ஏஜென்ட்",
 )
@@ -111,7 +126,7 @@ def detect_language(text: str, fallback: Language | None = None) -> Language:
     return fallback if (fallback is not None and not tokens) else Language.EN
 
 
-def _extract_slot(text: str) -> str | None:
+def _extract_slot(text: str) -> Literal["morning", "afternoon", "evening"] | None:
     low = text.lower()
     if any(w in low for w in ("morning", "subah", "सुबह", "காலை")):
         return "morning"
@@ -193,6 +208,12 @@ def _extract_address_parts(text: str) -> tuple[str | None, str | None, str | Non
     return line1, landmark or None, pincode, invalid_pin
 
 
+def is_explicit_opt_out(text: str) -> bool:
+    """Only deterministic opt-out language may authorize immediate suppression."""
+    low = text.lower().strip()
+    return any(re.search(pattern, low) for pattern in _STOP_PATTERNS)
+
+
 def extract_intent_deterministic(
     text: str,
     *,
@@ -248,7 +269,11 @@ def extract_intent_deterministic(
 
     # 3. Human escalation / disputed order
     if any(w in low for w in _HUMAN_DISPUTE_WORDS):
-        disputed = any(w in low for w in ("never ordered", "didn't order", "did not order", "not my order", "dispute", "गलत ऑर्डर", "मैंने ऑर्डर नहीं किया", "நான் ஆர்டர் செய்யவில்லை"))
+        disputed = any(w in low for w in (
+            "never ordered", "didn't order", "did not order", "not my order",
+            "wrong order", "wrong item", "received the wrong", "dispute",
+            "गलत ऑर्डर", "मैंने ऑर्डर नहीं किया", "நான் ஆர்டர் செய்யவில்லை",
+        ))
         return ExtractedIntent(
             intent=IntentType.REQUEST_HUMAN,
             language=lang,
@@ -302,7 +327,9 @@ def extract_intent_deterministic(
     # 7. Re-attempt date / slot extraction (when not actively collecting an address)
     extracted_date = _extract_date(text, today)
     extracted_slot = _extract_slot(text)
-    if (extracted_date or extracted_slot) and reason_code != "ADDRESS_ISSUE" and pending_action != "address":
+    if (extracted_date or extracted_slot) and (
+        reason_code != "ADDRESS_ISSUE" or pending_action == "address_and_reattempt"
+    ) and pending_action != "address":
         missing = []
         if not extracted_date:
             missing.append("date")
@@ -382,6 +409,28 @@ def extract_intent_deterministic(
     )
 
 
+def _build_safe_llm_context(
+    reason_code: str,
+    intent: ExtractedIntent,
+) -> dict[str, str | bool | list[str] | None] | None:
+    if reason_code not in _SAFE_LLM_REASON_CODES:
+        return None
+    if any(field not in _SAFE_LLM_MISSING_FIELDS for field in intent.missing_fields):
+        return None
+    if intent.extracted_slot not in {None, "morning", "afternoon", "evening"}:
+        return None
+
+    return {
+        "reason_code": reason_code,
+        "intent": intent.intent.value,
+        "language": intent.language.value,
+        "requires_confirmation": intent.requires_confirmation,
+        "missing_fields": sorted(set(intent.missing_fields)),
+        "date_present": intent.extracted_date is not None,
+        "slot": intent.extracted_slot,
+    }
+
+
 def extract_intent(
     text: str,
     *,
@@ -389,11 +438,8 @@ def extract_intent(
     active_language: Language | None = None,
     pending_action: str | None = None,
     today: date | None = None,
-    customer_name: str | None = None,
-    address_line1: str | None = None,
-    awb: str | None = None,
 ) -> ExtractedIntent:
-    """Use PII-masked LLM if configured, otherwise use the deterministic extractor."""
+    """Extract intent locally; an optional LLM sees only allowlisted structured fields."""
     deterministic = extract_intent_deterministic(
         text,
         reason_code=reason_code,
@@ -401,22 +447,22 @@ def extract_intent(
         pending_action=pending_action,
         today=today,
     )
-    if pending_action == "address" or (
-        deterministic.intent == IntentType.CORRECT_ADDRESS
-        and not any(deterministic.address_fields.model_dump().values())
-    ):
+    if pending_action in {"address", "address_and_reattempt"} or deterministic.intent in {
+        IntentType.OPT_OUT,
+        IntentType.CORRECT_ADDRESS,
+        IntentType.ADD_LANDMARK,
+        IntentType.UNCLEAR,
+    }:
+        return deterministic
+
+    safe_context = _build_safe_llm_context(reason_code, deterministic)
+    if safe_context is None:
         return deterministic
 
     api_key = os.getenv("OPENAI_API_KEY") or os.getenv("LLM_API_KEY")
     if not api_key:
         return deterministic
 
-    masked_text = mask_pii(
-        text,
-        customer_name=customer_name,
-        address_line1=address_line1,
-        awb=awb,
-    )
     base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
     model = os.getenv("LLM_MODEL", "gpt-4o-mini")
     try:
@@ -429,7 +475,10 @@ def extract_intent(
                 "response_format": {"type": "json_object"},
                 "messages": [
                     {"role": "system", "content": LLM_SYSTEM_PROMPT},
-                    {"role": "user", "content": f"reason_code={reason_code}\nmessage={masked_text}"},
+                    {
+                        "role": "user",
+                        "content": json.dumps(safe_context, separators=(",", ":"), sort_keys=True),
+                    },
                 ],
             },
             timeout=10.0,
@@ -437,8 +486,10 @@ def extract_intent(
         resp.raise_for_status()
         content = resp.json()["choices"][0]["message"]["content"]
         parsed = ExtractedIntent.model_validate(json.loads(content))
-        parsed.extractor_source = "llm"
-        return parsed
+        if parsed.intent != deterministic.intent:
+            return deterministic
+        deterministic.extractor_source = "llm"
+        return deterministic
     except Exception as exc:
         log.warning(
             "intent_extraction_failed error_type=%s; using deterministic fallback",

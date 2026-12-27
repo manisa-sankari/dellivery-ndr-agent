@@ -5,7 +5,7 @@ from datetime import date
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SecretStr, field_validator
 
 
 class Language(str, Enum):
@@ -65,14 +65,17 @@ class ExtractedIntent(BaseModel):
 
 
 class ConversationMessage(BaseModel):
-    role: Literal["agent", "customer", "system"]
+    role: Literal["agent", "customer", "operator", "system"]
     text: str
     created_at: str
+    delivery_status: Literal["confirmed", "recorded", "failed", "uncertain"] | None = None
 
 
 class ConversationRecord(BaseModel):
     conversation_id: str
     awb: str
+    tenant_id: str = "evaluation"
+    tms_credential_ref: str | None = None
     ndr_id: str | None = None
     reason_code: str
     brand: str | None = None
@@ -86,6 +89,12 @@ class ConversationRecord(BaseModel):
     collected_data: dict[str, Any] = Field(default_factory=dict)
     reminder_sent: bool = False
     turn_count: int = 0
+    waiting_generation: int = 0
+    automation_paused: bool = False
+    human_owner_id: str | None = None
+    human_owned_at: str | None = None
+    resume_state: ConversationState | None = None
+    escalation_reason: str | None = None
     write_status: str | None = None
     last_error: str | None = None
     messages: list[ConversationMessage] = Field(default_factory=list)
@@ -93,9 +102,51 @@ class ConversationRecord(BaseModel):
     updated_at: str
 
 
+class ConversationSummary(BaseModel):
+    conversation_id: str
+    awb: str
+    ndr_id: str | None
+    status: ConversationState
+    reason_code: str
+    created_at: str
+    updated_at: str
+
+
+class ConversationListResponse(BaseModel):
+    conversations: list[ConversationSummary]
+    total: int
+    limit: int
+    offset: int
+
+
+class ConversationWorkflowState(BaseModel):
+    state: ConversationState
+    pending_action: str | None
+    escalation_reason: str | None
+    automation_paused: bool
+    human_owner_id: str | None
+    human_owned_at: str | None
+    resume_state: ConversationState | None
+    waiting_generation: int
+    write_actions: dict[str, str] = Field(default_factory=dict)
+    operator_instruction: str | None = None
+
+
+class ConversationDetailResponse(ConversationSummary):
+    messages: list[ConversationMessage]
+    workflow_state: ConversationWorkflowState
+
+
 class EvalCreateConversationRequest(BaseModel):
     awb: str = Field(min_length=1)
-    tms_api_key: str = Field(min_length=1)
+    tms_api_key: SecretStr | None = None
+
+    @field_validator("tms_api_key")
+    @classmethod
+    def require_non_empty_tms_api_key(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None and not value.get_secret_value().strip():
+            raise ValueError("TMS credential is required")
+        return value
 
 
 class EvalMessageText(BaseModel):

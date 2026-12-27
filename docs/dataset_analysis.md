@@ -1,38 +1,64 @@
 # Dataset Analysis
 
-> **Status: BLOCKED ON PILOT PACK.** No pilot dataset (`*.zip`, `*.csv`, `*.json`, `*.jsonl`) is currently present in `data/` (only `.gitkeep` exists) or elsewhere in the workspace. **No statistics have been fabricated.**
+This analysis uses local, git-ignored input files. It reports aggregate values only; no customer text, addresses, names, phone numbers, or identifiers are reproduced here.
 
-## 1. What Is Needed to Complete This Analysis
-Provide the pilot pack archive (stored outside Git in `data/`, which is git-ignored) containing:
-1. Historical NDR / shipment records (CSV, JSON, or JSONL).
-2. Historical customer conversation transcripts / logs (for language & intent distribution).
-3. Client brief or kick-off notes (if available, for baseline SLA/RTO metrics).
+## 1. Inventory and validation
 
-Once available, run the PII-safe inventory script first:
+| Dataset | Records | JSONL parse errors | Purpose |
+|---|---:|---:|---|
+| `data/ndr_events.jsonl` | 2,000 | 0 | Operational NDR intake seed only |
+| `data/sample_conversations.jsonl` | 300 | 0 | Gold evaluation examples only; never seeded into operational tables |
+
+The evaluation corpus has 300 records with 0 malformed JSON rows. Its action, language, and gold-entity labels are used by the local evaluator. The local demo ingestion script does not read or insert these examples.
+
+## 2. NDR reason-code distribution
+
+| Supported reason code | Count |
+|---|---:|
+| `CUSTOMER_NOT_REACHABLE` | 757 |
+| `ADDRESS_ISSUE` | 462 |
+| `CUSTOMER_REFUSED` | 266 |
+| `FUTURE_DELIVERY_REQUESTED` | 270 |
+| `COD_NOT_READY` | 245 |
+| **Total** | **2,000** |
+
+`CUSTOMER_UNAVAILABLE` is accepted as a compatibility alias and normalized to `CUSTOMER_NOT_REACHABLE`; it does not add a new operational reason code.
+
+## 3. Evaluation language distribution
+
+| Language label | Count |
+|---|---:|
+| English | 94 |
+| Hinglish | 88 |
+| Hindi | 69 |
+| Tamil | 49 |
+| **Total** | **300** |
+
+The corpus contains 21 examples with no customer turns, 70 with one turn, 198 with two turns, and 11 with three turns.
+
+## 4. Gold action distribution
+
+| Gold action | Count |
+|---|---:|
+| Reattempt | 97 |
+| Address update | 55 |
+| Prepaid | 31 |
+| RTO | 26 |
+| No reply | 21 |
+| Close politely | 20 |
+| Redirect | 18 |
+| No promise | 17 |
+| Opt out | 15 |
+| **Total** | **300** |
+
+These are labels in an evaluation corpus, not recorded production outcomes. There are no verified delivery outcomes, costs, or rescue rates in these files.
+
+## 5. Reproducible evaluator
+
+From the repository root in PowerShell:
+
 ```powershell
-python scripts/inspect_pilot_pack.py data\<pilot-pack>.zip
+.\.venv\Scripts\python.exe scripts\evaluate_conversations.py
 ```
 
-## 2. Inventory & Hygiene Plan (via `scripts/inspect_pilot_pack.py`)
-The existing inspection script checks, without printing raw PII values:
-- File list and byte sizes inside the archive.
-- Record counts and exact duplicate row counts.
-- Field names and per-field missingness (`None` / `""`).
-
-## 3. Failure Reason Distribution
-`[PENDING PILOT PACK]`
-- Total NDR records analyzed: _Not yet available_
-- Exact duplicate records: _Not yet available_
-- Breakdown by `reason_code` / failure reason: _Not yet available_
-- Missingness / malformed fields summary: _Not yet available_
-
-## 4. Language Distribution
-`[PENDING PILOT PACK]`
-- Breakdown of customer conversations by detected/tagged language: _Not yet available_
-- Script / transliteration patterns (e.g., Hinglish, Tanglish, regional scripts): _Not yet available_
-
-## 5. RTO & Resolution Baseline
-`[PENDING PILOT PACK]`
-- Baseline outcome split (Delivered after re-attempt vs. RTO vs. Opt-out vs. Open): _Not yet available_
-- Average attempts before RTO: _Not yet available_
-- Pincode / address-quality concentration: _Not yet available_
+The evaluator uses deterministic extraction only, emits aggregate metrics without raw input values, and performs no database or network operations. See [test_results.md](./test_results.md) for the latest observed score and known exact-field extraction gaps.

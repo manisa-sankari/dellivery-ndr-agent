@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -31,6 +31,7 @@ class WriteRecord:
     last_error: str | None
     created_at: str
     updated_at: str
+    created_now: bool = False
 
 
 class WriteStore:
@@ -116,7 +117,7 @@ class WriteStore:
                 "SELECT * FROM tms_write_outbox WHERE idempotency_key = ?",
                 (idempotency_key,),
             ).fetchone()
-            return self._row_to_record(row)
+            return replace(self._row_to_record(row), created_now=True)
 
     def _update_status(
         self,

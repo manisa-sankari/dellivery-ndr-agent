@@ -36,6 +36,44 @@ Idempotency: writes accept an `Idempotency-Key` header.
 9. Is payment-mode only COD to prepaid, and what confirms that payment happened?
 
 ## Client choices
-28 requests/minute per process; 3 retries with 1, 2, 4 s backoff; Retry-After over 120 s fails.
-Retries: transport errors, 429, 5xx. Writes reuse one key; unresolved writes raise
-`UncertainWriteError`. Webhook and test-NDR calls are not implemented.
+The client shares a sliding-window limiter across all TMS client instances in a
+process and admits at most 28 requests per minute (the sandbox limit is 30 per
+minute per key). This is process-local, not shared across worker processes or
+replicas. Use a single worker or a distributed limiter when deploying multiple
+workers with the same key.
+
+Reads retry transient transport errors, 429, and 5xx responses with bounded
+exponential backoff and jitter. The default is three retries (four total
+attempts); `TMS_MAX_RETRIES` accepts 0-10, `TMS_BACKOFF_JITTER` accepts 0-1,
+and `TMS_MAX_RETRY_AFTER_SECONDS` defaults to 120 and is capped at 600.
+`Retry-After` is honored when present and within the configured cap.
+
+Keyed writes retry only explicit 429 rejections, reusing the same idempotency
+key. A write timeout or 5xx response is treated as uncertain and is never
+automatically resubmitted. The SQLite outbox preserves the uncertain status
+across restarts and blocks another POST; read-based reconciliation is only
+available when a caller supplies a verified `applied` predicate. No such
+predicate is used by the application because the API's applied-write markers
+are undocumented. Uncertain operations therefore require safe external
+reconciliation or operator review. Webhook and test-NDR calls are not
+implemented.
+
+## Automated NDR intake
+The application poller uses only the documented `GET /v1/ndr?status=open`
+list endpoint and follows `next_page`. It performs a complete scan from page 1
+each polling interval; no incremental cursor or time filter is documented.
+The SQLite checkpoint is advanced only after the full pagination sequence
+completes. Events are deduplicated by tenant plus NDR ID, with a durable
+processing lease and retry/failure status. Conversation creation uses the same
+tenant/NDR identity to recover safely if the process stops between creating a
+conversation and completing its intake record.
+
+The poller is disabled by default and starts only with
+`NDR_POLLING_ENABLED=true`; `NDR_POLLING_INTERVAL_SECONDS` defaults to 60.
+Polling and its in-memory request limiter are process-local. Do not run
+multiple poller processes against the same tenant until shared coordination
+and rate limiting are deployed. `GET /api/ops/ndr-intake` is available only in
+production and is tenant-authenticated. Since NDR response fields are not
+verified against the live API, records without a stable NDR ID, AWB, or
+supported reason code are persisted as invalid rather than creating a
+conversation.

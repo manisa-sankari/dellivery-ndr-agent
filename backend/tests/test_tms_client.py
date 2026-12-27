@@ -71,6 +71,32 @@ def test_ndr_retrieval_and_pagination():
     assert [r.url.params["page"] for r in seen] == ["1", "2"]
 
 
+def test_empty_page_can_be_followed_by_results():
+    c, _, _ = make(
+        (200, {"items": [], "next_page": 2}),
+        (200, {"items": [{"ndr_id": "N1"}], "next_page": None}),
+    )
+    assert list(c.iter_ndr()) == [{"ndr_id": "N1"}]
+
+
+def test_repeated_page_content_fails_safely():
+    c, seen, _ = make(
+        (200, {"items": [{"ndr_id": "N1"}], "next_page": 2}),
+        (200, {"items": [{"ndr_id": "N1"}], "next_page": 3}),
+    )
+    with pytest.raises(t.MalformedResponseError, match="repeated page contents"):
+        list(c.iter_ndr())
+    assert len(seen) == 2
+
+
+def test_overlapping_pages_yield_each_ndr_once():
+    c, _, _ = make(
+        (200, {"items": [{"ndr_id": "N1"}], "next_page": 2}),
+        (200, {"items": [{"ndr_id": "N1"}, {"ndr_id": "N2"}], "next_page": None}),
+    )
+    assert list(c.iter_ndr()) == [{"ndr_id": "N1"}, {"ndr_id": "N2"}]
+
+
 def test_pagination_loop_is_stopped():
     c, _, _ = make((200, {"items": [], "next_page": 1}))
     with pytest.raises(t.MalformedResponseError):
@@ -107,6 +133,20 @@ def test_rate_limiter_waits_after_28_calls():
     for _ in range(29):
         c.get_shipment("A1")
     assert clock.sleeps == [60.0]
+
+
+def test_process_clients_share_safe_rate_limiter():
+    first = t.TMSClient("test-key", "https://tms.test", transport=httpx.MockTransport(lambda _: httpx.Response(200, json={})))
+    second = t.TMSClient("test-key", "https://tms.test", transport=httpx.MockTransport(lambda _: httpx.Response(200, json={})))
+    assert first.limiter is second.limiter
+    assert first.limiter.limit <= 30
+    first.close()
+    second.close()
+
+
+def test_rate_limiter_rejects_configuration_over_sandbox_limit():
+    with pytest.raises(ValueError):
+        t.RateLimiter(limit=31)
 
 
 def test_rate_limiter_concurrency_does_not_hold_lock_during_sleep():
@@ -171,6 +211,15 @@ def test_500_backoff_default_jitter_is_bounded():
     assert 4.0 <= clock.sleeps[2] <= 4.8
 
 
+def test_retry_limit_can_be_configured_from_environment(monkeypatch):
+    monkeypatch.setenv("TMS_MAX_RETRIES", "1")
+    c, seen, clock = make((500, {}), backoff_jitter=0.0)
+    with pytest.raises(t.TransientError):
+        c.get_shipment("A1")
+    assert len(seen) == 2
+    assert clock.sleeps == [1]
+
+
 def test_timeout_then_success():
     c, seen, _ = make(TIMEOUT, (200, {}))
     c.get_shipment("A1")
@@ -178,7 +227,7 @@ def test_timeout_then_success():
 
 
 def test_key_reused_on_retry_and_deterministic():
-    c, seen, _ = make(TIMEOUT, (500, {}), (200, {}))
+    c, seen, _ = make((429, {}, {"Retry-After": "1"}), (200, {}))
     c.set_prepaid("A1", intent_id="e1")
     assert len({r.headers["Idempotency-Key"] for r in seen}) == 1
     assert t.idempotency_key("A1", "rto", {}, "e1") == t.idempotency_key("A1", "rto", {}, "e1")
@@ -199,10 +248,10 @@ def test_204_no_content_handled_for_write_and_read():
 
 
 def test_lost_response_verified_by_read():
-    c, seen, _ = make(TIMEOUT, TIMEOUT, TIMEOUT, TIMEOUT, (200, {"mode": "prepaid"}))
+    c, seen, _ = make(TIMEOUT, (200, {"mode": "prepaid"}))
     out = c.set_prepaid("A1", intent_id="e1", applied=lambda s: s["mode"] == "prepaid")
     assert out["verified_by_read"]
-    assert [r.method for r in seen] == ["POST"] * 4 + ["GET"]
+    assert [r.method for r in seen] == ["POST", "GET"]
 
 
 def test_lost_response_unverified_is_uncertain():
@@ -213,29 +262,41 @@ def test_lost_response_unverified_is_uncertain():
 
 
 def test_verification_callback_exception_preserves_uncertain_write_error():
-    c, _, _ = make(TIMEOUT, TIMEOUT, TIMEOUT, TIMEOUT, (200, {"unexpected": 1}))
+    c, _, _ = make(TIMEOUT, (200, {"unexpected": 1}))
     with pytest.raises(t.UncertainWriteError) as e:
         c.set_prepaid("A1", intent_id="e1", applied=lambda s: s["mode"] == "prepaid")
     assert e.value.key == t.idempotency_key("A1", "payment-mode", {"mode": "prepaid"}, "e1")
 
 
 def test_verification_callback_false_preserves_uncertain_write_error():
-    c, _, _ = make(TIMEOUT, TIMEOUT, TIMEOUT, TIMEOUT, (200, {"mode": "cod"}))
+    c, _, _ = make(TIMEOUT, (200, {"mode": "cod"}))
     with pytest.raises(t.UncertainWriteError) as e:
         c.set_prepaid("A1", intent_id="e1", applied=lambda s: s["mode"] == "prepaid")
     assert e.value.key == t.idempotency_key("A1", "payment-mode", {"mode": "prepaid"}, "e1")
 
 
-def test_rejection_after_lost_response_is_uncertain():
-    c, _, _ = make(TIMEOUT, (409, {}))
-    with pytest.raises(t.UncertainWriteError):
+def test_permanent_write_rejection_is_not_retried():
+    c, seen, _ = make((409, {}))
+    with pytest.raises(t.TMSError):
         c.confirm_rto("A1", "refused", intent_id="e1")
+    assert len(seen) == 1
 
 
-@pytest.mark.parametrize("status", [401, 403])
-def test_invalid_credentials_not_retried(status):
+def test_write_server_error_is_uncertain_without_retry():
+    c, seen, _ = make((500, {}))
+    with pytest.raises(t.UncertainWriteError) as exc_info:
+        c.opt_out("A1", intent_id="e1")
+    assert exc_info.value.status == 500
+    assert [request.method for request in seen] == ["POST"]
+
+
+@pytest.mark.parametrize(
+    "status,error_type",
+    [(400, t.TMSError), (401, t.AuthError), (403, t.PermissionDeniedError), (404, t.NotFoundError)],
+)
+def test_permanent_errors_are_typed_and_not_retried(status, error_type):
     c, seen, _ = make((status, {}))
-    with pytest.raises(t.AuthError):
+    with pytest.raises(error_type):
         c.list_ndr()
     assert len(seen) == 1
 
@@ -245,6 +306,21 @@ def test_permanent_error_not_retried():
     with pytest.raises(t.TMSError):
         c.set_prepaid("A1", intent_id="e1")
     assert len(seen) == 1
+
+
+@pytest.mark.parametrize(
+    "environment,value",
+    [
+        ("TMS_MAX_RETRIES", "-1"),
+        ("TMS_MAX_RETRIES", "11"),
+        ("TMS_MAX_RETRY_AFTER_SECONDS", "inf"),
+        ("TMS_BACKOFF_JITTER", "1.1"),
+    ],
+)
+def test_retry_environment_configuration_is_validated(monkeypatch, environment, value):
+    monkeypatch.setenv(environment, value)
+    with pytest.raises(ValueError):
+        t.TMSClient("test-key", "https://tms.test", transport=httpx.MockTransport(lambda _: httpx.Response(200, json={})))
 
 
 @pytest.mark.parametrize("body", ["<html>", [1]])
@@ -262,9 +338,10 @@ def test_malformed_write_response_is_uncertain():
 
 def test_logs_hide_awb_and_address(caplog):
     caplog.set_level("INFO")
-    c, _, _ = make((500, {}), (200, {}))
+    c, _, _ = make((429, {}), (200, {}))
     c.update_address("AWB999", "12 Secret St", "temple", "Theni", "625531", intent_id="e1")
     assert "AWB999" not in caplog.text and "Secret" not in caplog.text
+    assert "test-key" not in caplog.text
 
 
 def test_get_ndr_and_check_pincode():

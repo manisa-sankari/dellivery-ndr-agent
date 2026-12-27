@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -31,6 +32,12 @@ DEFAULT_BASE_URL = "https://d2fx6o52qv8n2b.cloudfront.net"
 IST = timezone(timedelta(hours=5, minutes=30))
 SLOTS = {"morning", "afternoon", "evening"}
 NDR_STATUSES = {"open", "closed"}
+MAX_REQUESTS_PER_MINUTE = 30
+SAFE_REQUESTS_PER_MINUTE = 28
+DEFAULT_MAX_RETRIES = 3
+MAX_CONFIGURED_RETRIES = 10
+DEFAULT_MAX_RETRY_AFTER = 120.0
+MAX_CONFIGURED_RETRY_AFTER = 600.0
 
 
 class TMSError(Exception):
@@ -39,20 +46,49 @@ class TMSError(Exception):
         self.status = status
 
 
-class AuthError(TMSError): ...
-class RateLimitError(TMSError): ...
-class TransientError(TMSError): ...
-class MalformedResponseError(TMSError): ...
+class AuthError(TMSError):
+    """The TMS rejected the configured credentials."""
+
+
+class PermissionDeniedError(TMSError):
+    """The configured TMS credentials lack permission for the operation."""
+
+
+class NotFoundError(TMSError):
+    def __init__(self, resource: str, status: int = 404):
+        super().__init__(f"{resource} not found", status)
+        self.resource = resource
+
+
+class RateLimitError(TMSError):
+    """The TMS rate limit was reached."""
+
+
+class TransientError(TMSError):
+    """A read failed due to a retryable transport or upstream server error."""
+
+
+class MalformedResponseError(TMSError):
+    """The TMS response did not match the supported response shape."""
+
+
 class UncertainWriteError(TMSError):
-    """The write may or may not have been applied. Retry only with .key."""
-    def __init__(self, message: str, key: str):
-        super().__init__(message)
+    """A write may have been applied. Reconcile; do not submit it blindly again."""
+
+    def __init__(self, message: str, key: str, status: int | None = None):
+        super().__init__(message, status)
         self.key = key
 
 
 class RateLimiter:
-    """Sliding window, per process. Every attempt, including retries, takes a slot."""
-    def __init__(self, limit=28, window=60.0, clock=time.monotonic, sleep=time.sleep):
+    """Sliding-window limiter. Every request attempt, including retries, takes a slot."""
+
+    def __init__(self, limit=SAFE_REQUESTS_PER_MINUTE, window=60.0,
+                 clock=time.monotonic, sleep=time.sleep):
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_REQUESTS_PER_MINUTE:
+            raise ValueError(f"limit must be an integer from 1 to {MAX_REQUESTS_PER_MINUTE}")
+        if isinstance(window, bool) or not isinstance(window, (int, float)) or not math.isfinite(window) or window <= 0:
+            raise ValueError("window must be a positive finite number")
         self.limit, self.window, self.clock, self.sleep = limit, window, clock, sleep
         self._calls: deque[float] = deque()
         self._lock = threading.Lock()
@@ -70,6 +106,32 @@ class RateLimiter:
                 wait = max(0.0, self.window - (now - self._calls[0]))
             # Sleep outside the lock so concurrent callers are not serialized on I/O waits.
             self.sleep(wait)
+
+
+_PROCESS_RATE_LIMITER = RateLimiter()
+
+
+def _configured_int(name: str, default: int) -> int:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    try:
+        return int(value)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an integer") from exc
+
+
+def _configured_float(name: str, default: float) -> float:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    try:
+        result = float(value)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a number") from exc
+    if not math.isfinite(result):
+        raise ValueError(f"{name} must be finite")
+    return result
 
 
 def _normalize_for_key(value: Any) -> Any:
@@ -114,21 +176,33 @@ def _retry_after(value: str | None) -> float | None:
     if not value:
         return None
     try:
-        return max(0.0, float(value))
+        seconds = float(value)
+        return max(0.0, seconds) if math.isfinite(seconds) else None
     except ValueError:
         try:
             when = parsedate_to_datetime(value)
             if when.tzinfo is None:
                 when = when.replace(tzinfo=timezone.utc)
             return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
+
+
+def _not_found_resource(method: str, path: str, params: dict | None) -> str:
+    if method == "GET" and path == "/v1/ndr" and params and params.get("awb"):
+        return "NDR"
+    if method == "GET" and path.startswith("/v1/shipments/"):
+        return "shipment"
+    if method == "GET" and path.startswith("/v1/pincodes/"):
+        return "pincode"
+    return "TMS resource"
 
 
 class TMSClient:
     def __init__(self, api_key: str | None = None, base_url: str | None = None, *,
-                 timeout=10.0, max_retries=3, max_retry_after=120.0,
-                 backoff_jitter: float = 0.2,
+                 timeout=10.0, max_retries: int | None = None,
+                 max_retry_after: float | None = None,
+                 backoff_jitter: float | None = None,
                  rng: Callable[[float, float], float] = random.uniform,
                  limiter: RateLimiter | None = None, sleep=time.sleep,
                  transport: httpx.BaseTransport | None = None,
@@ -136,14 +210,35 @@ class TMSClient:
         api_key = api_key or os.getenv("TMS_API_KEY")
         if not api_key:
             raise AuthError("TMS_API_KEY is not set")
-        if backoff_jitter < 0:
-            raise ValueError("backoff_jitter must be non-negative")
-        self.max_retries = max_retries
-        self.max_retry_after = max_retry_after
-        self.backoff_jitter = backoff_jitter
+        retries = _configured_int("TMS_MAX_RETRIES", DEFAULT_MAX_RETRIES) if max_retries is None else max_retries
+        retry_after_cap = (
+            _configured_float("TMS_MAX_RETRY_AFTER_SECONDS", DEFAULT_MAX_RETRY_AFTER)
+            if max_retry_after is None
+            else max_retry_after
+        )
+        jitter = _configured_float("TMS_BACKOFF_JITTER", 0.2) if backoff_jitter is None else backoff_jitter
+        if isinstance(retries, bool) or not isinstance(retries, int) or not 0 <= retries <= MAX_CONFIGURED_RETRIES:
+            raise ValueError(f"max_retries must be an integer from 0 to {MAX_CONFIGURED_RETRIES}")
+        if (
+            isinstance(retry_after_cap, bool)
+            or not isinstance(retry_after_cap, (int, float))
+            or not math.isfinite(retry_after_cap)
+            or not 0 <= retry_after_cap <= MAX_CONFIGURED_RETRY_AFTER
+        ):
+            raise ValueError(f"max_retry_after must be between 0 and {MAX_CONFIGURED_RETRY_AFTER}")
+        if (
+            isinstance(jitter, bool)
+            or not isinstance(jitter, (int, float))
+            or not math.isfinite(jitter)
+            or not 0 <= jitter <= 1
+        ):
+            raise ValueError("backoff_jitter must be between 0 and 1")
+        self.max_retries = retries
+        self.max_retry_after = retry_after_cap
+        self.backoff_jitter = jitter
         self._rng = rng
         self.sleep = sleep
-        self.limiter = limiter or RateLimiter()
+        self.limiter = limiter if limiter is not None else _PROCESS_RATE_LIMITER
         self.write_store = write_store
         self._http = httpx.Client(
             base_url=base_url or os.getenv("TMS_BASE_URL") or DEFAULT_BASE_URL,
@@ -163,9 +258,9 @@ class TMSClient:
                  key: str | None = None,
                  on_retry: Callable[[str], None] | None = None) -> Any:
         headers = {"Idempotency-Key": key} if key else {}
-        safe = method == "GET" or key is not None  # only these may be repeated
+        is_read = method == "GET"
         route = re.sub(r"(/(shipments|pincodes)/)[^/]+", r"\1{id}", path)
-        maybe_applied = False
+        error: TMSError | None = None
         for attempt in range(self.max_retries + 1):
             self.limiter.acquire()
             delay, status = None, None
@@ -174,8 +269,10 @@ class TMSClient:
                                               json=body, headers=headers)
                 status = response.status_code
             except httpx.TransportError as exc:
-                maybe_applied = True
-                error: TMSError = TransientError(type(exc).__name__)
+                if not is_read:
+                    raise UncertainWriteError("write outcome unknown after transport failure", key or "") from exc
+                error = TransientError(type(exc).__name__)
+                retryable = True
             else:
                 log.info("tms method=%s route=%s status=%s attempt=%s",
                          method, route, status, attempt + 1)
@@ -194,20 +291,26 @@ class TMSClient:
                 if status == 429:
                     error = RateLimitError("rate limited", status)
                     delay = _retry_after(response.headers.get("Retry-After"))
+                    retryable = is_read or key is not None
                 elif status >= 500:
-                    maybe_applied = True
                     error = TransientError("server error", status)
+                    if not is_read:
+                        raise UncertainWriteError("write outcome unknown after server error", key or "", status)
                     delay = _retry_after(response.headers.get("Retry-After"))
+                    retryable = True
                 else:
-                    # A rejection after an ambiguous attempt proves nothing about it.
-                    if key and maybe_applied:
-                        raise UncertainWriteError(f"HTTP {status} after ambiguous attempt", key)
-                    kind = AuthError if status in (401, 403) else TMSError
+                    if status == 401:
+                        raise AuthError("TMS credentials rejected", status)
+                    if status == 403:
+                        raise PermissionDeniedError("TMS permission denied", status)
+                    if status == 404:
+                        resource = _not_found_resource(method, path, params)
+                        raise NotFoundError(resource, status)
                     # Response bodies are not included: they may carry PII.
-                    raise kind(f"HTTP {status}", status)
+                    raise TMSError(f"HTTP {status}", status)
 
             too_long = delay is not None and delay > self.max_retry_after
-            if not safe or attempt == self.max_retries or too_long:
+            if not retryable or attempt == self.max_retries or too_long:
                 break
             if on_retry is not None:
                 on_retry(type(error).__name__)
@@ -215,12 +318,14 @@ class TMSClient:
                 wait = delay
             else:
                 base = min(2.0 ** attempt, 30.0)
-                jitter = self._rng(0.0, base * self.backoff_jitter) if self.backoff_jitter > 0 else 0.0
-                wait = base + jitter
+                jitter_cap = base * self.backoff_jitter
+                jitter = self._rng(0.0, jitter_cap) if jitter_cap > 0 else 0.0
+                jitter = min(max(jitter, 0.0), jitter_cap)
+                wait = min(base + jitter, 60.0)
             log.warning("tms retry route=%s status=%s wait=%.1f", route, status, wait)
             self.sleep(wait)
-        if method != "GET" and maybe_applied:
-            raise UncertainWriteError("write outcome unknown", key or "")
+        if error is None:
+            raise RuntimeError("TMS request ended without a response or transport error")
         raise error
 
     # Reads
@@ -245,23 +350,45 @@ class TMSClient:
         if items_field is not None:
             items_field = _require_non_empty(items_field, "items_field")
 
-        page, seen = 1, set()
+        page, seen_pages, seen_items, page_fingerprints = 1, set(), set(), set()
         while page is not None:
-            if page in seen or len(seen) >= max_pages:
+            if page in seen_pages or len(seen_pages) >= max_pages:
                 raise MalformedResponseError("pagination loop or page cap reached")
-            seen.add(page)
+            seen_pages.add(page)
             data = self.list_ndr(status, page, per_page)
             if "next_page" not in data:
                 raise MalformedResponseError("next_page missing")
+            next_page = data["next_page"]
+            if next_page is not None and (
+                isinstance(next_page, bool) or not isinstance(next_page, int) or next_page < 1
+            ):
+                raise MalformedResponseError("next_page is not a positive integer")
             # ASSUMPTION: items are in the only list-valued field (name undocumented).
             lists = [k for k, v in data.items() if isinstance(v, list)]
             field = items_field or (lists[0] if len(lists) == 1 else None)
             if field is None or not isinstance(data.get(field), list):
                 raise MalformedResponseError("cannot identify the items list")
-            yield from data[field]
-            page = data["next_page"]  # ASSUMPTION: a page number or null
-            if page is not None and (isinstance(page, bool) or not isinstance(page, int) or page < 1):
-                raise MalformedResponseError("next_page is not a positive integer")
+            items = data[field]
+            if items:
+                try:
+                    fingerprint = json.dumps(items, sort_keys=True, ensure_ascii=False)
+                except (TypeError, ValueError) as exc:
+                    raise MalformedResponseError("items are not valid JSON values") from exc
+                if fingerprint in page_fingerprints:
+                    raise MalformedResponseError("repeated page contents")
+                page_fingerprints.add(fingerprint)
+            for item in items:
+                if not isinstance(item, dict):
+                    raise MalformedResponseError("NDR item must be an object")
+                identity = next(
+                    (f"{key}:{item[key]}" for key in ("ndr_id", "id", "awb")
+                     if item.get(key) not in (None, "")),
+                    json.dumps(item, sort_keys=True, ensure_ascii=False),
+                )
+                if identity not in seen_items:
+                    seen_items.add(identity)
+                    yield item
+            page = next_page
 
     def get_shipment(self, awb: str) -> dict:
         awb = _require_non_empty(awb, "awb")
@@ -294,18 +421,25 @@ class TMSClient:
             key = record.idempotency_key
             if record.write_status == "succeeded":
                 return {"already_applied": True, "idempotency_key": key}
-            if record.write_status == "uncertain":
+            if record.write_status == "uncertain" or (
+                record.write_status == "pending" and not record.created_now
+            ):
                 verified = self._verify_by_read(awb, applied)
                 if verified is not None:
                     self.write_store.mark_succeeded(key)
                     return verified
+                if record.write_status == "pending":
+                    self.write_store.mark_uncertain(key, "pending_write_recovered_after_restart")
                 raise UncertainWriteError("prior write outcome uncertain", key)
 
-        on_retry = (
-            (lambda err_name: self.write_store.mark_retrying(key, err_name))
-            if self.write_store is not None
-            else None
-        )
+        on_retry: Callable[[str], None] | None = None
+        if self.write_store is not None:
+            write_store = self.write_store
+
+            def mark_retrying(err_name: str) -> None:
+                write_store.mark_retrying(key, err_name)
+
+            on_retry = mark_retrying
 
         try:
             result = self._request(
