@@ -82,8 +82,80 @@ def test_production_mock_tms_mode_requires_prod_jwt_and_uses_no_network(tmp_path
 
         created = client.post(
             "/api/eval/conversations",
-            json={"awb": "DLVSAMPLE100013", "tms_api_key": "ignored-placeholder"},
+            json={"awb": "SYNTH-AWB-005", "tms_api_key": "ignored-placeholder"},
             headers=headers,
         )
         assert created.status_code == 200
         assert "LOCAL DEMO SIMULATION" in created.json()["messages"][0]["text"]
+
+
+def test_production_mock_tms_mode_starts_cleanly_when_fixture_missing(tmp_path, monkeypatch):
+    secret = "render-prod-secret-at-least-32-bytes-long"
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("MOCK_TMS_MODE", "true")
+    monkeypatch.setenv("MOCK_TMS_TENANT_ID", "local-demo")
+    monkeypatch.setenv("NDR_POLLING_ENABLED", "false")
+    monkeypatch.setenv("REMINDER_SCHEDULER_ENABLED", "false")
+    monkeypatch.setenv("API_AUTH_SECRET", secret)
+    monkeypatch.setenv("LOCAL_DEMO_TMS_FIXTURE", str(tmp_path / "missing_ndr_events.jsonl"))
+
+    app = create_app(db_path=tmp_path / "tmp_ephemeral.db")
+    with TestClient(app) as client:
+        assert client.get("/health").json() == {"status": "ok"}
+        tok = _prod_token(secret)
+        headers = {"Authorization": f"Bearer {tok}"}
+        metrics = client.get("/api/ops/metrics", headers=headers)
+        assert metrics.status_code == 200
+        assert metrics.json()["ndr_event_count"] == 0
+
+        # Does not fabricate fake records when fixture is absent
+        missing = client.post(
+            "/api/eval/conversations",
+            json={"awb": "DLVSAMPLE100013", "tms_api_key": "ignored"},
+            headers=headers,
+        )
+        assert missing.status_code == 404
+
+
+def test_render_synthetic_demo_fixture_seeds_idempotently_across_restarts(tmp_path, monkeypatch):
+    secret = "render-prod-secret-at-least-32-bytes-long"
+    db_path = tmp_path / "render_demo.db"
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("MOCK_TMS_MODE", "true")
+    monkeypatch.setenv("MOCK_TMS_TENANT_ID", "local-demo")
+    monkeypatch.setenv("NDR_POLLING_ENABLED", "false")
+    monkeypatch.setenv("REMINDER_SCHEDULER_ENABLED", "false")
+    monkeypatch.setenv("API_AUTH_SECRET", secret)
+    monkeypatch.delenv("LOCAL_DEMO_TMS_FIXTURE", raising=False)
+
+    def forbidden_tms(*args, **kwargs):
+        raise AssertionError("real TMSClient must never be constructed in MOCK_TMS_MODE")
+
+    monkeypatch.setattr(TMSClient, "__init__", forbidden_tms)
+
+    tok = _prod_token(secret)
+    headers = {"Authorization": f"Bearer {tok}"}
+
+    # First boot seeds 12 synthetic records
+    with TestClient(create_app(db_path=db_path)) as client1:
+        m1 = client1.get("/api/ops/metrics", headers=headers).json()
+        assert m1["ndr_event_count"] == 12
+        assert m1["conversation_count"] == 12
+
+        # Verify wrong-order dispute escalation on SYNTH-AWB-009
+        convs = client1.get("/api/ops/conversations?search=SYNTH-AWB-009", headers=headers).json()["conversations"]
+        assert len(convs) == 1
+        cid = convs[0]["conversation_id"]
+        esc = client1.post(
+            f"/api/eval/conversations/{cid}/messages",
+            json={"text": "I never ordered this!"},
+            headers=headers,
+        )
+        assert esc.status_code == 200
+        assert "escalated" in esc.json()["messages"][0]["text"].lower()
+
+    # Second boot (restart) against same DB must NOT duplicate records
+    with TestClient(create_app(db_path=db_path)) as client2:
+        m2 = client2.get("/api/ops/metrics", headers=headers).json()
+        assert m2["ndr_event_count"] == 12
+        assert m2["conversation_count"] == 12

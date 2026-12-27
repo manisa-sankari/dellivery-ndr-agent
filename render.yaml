@@ -2,14 +2,10 @@ services:
   - type: web
     name: dellivery-ndr-agent
     runtime: python
-    plan: starter
+    plan: free
     healthCheckPath: /health
     buildCommand: pip install -r backend/requirements.txt && npm --prefix frontend ci && npm --prefix frontend run build
     startCommand: uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port $PORT
-    disk:
-      name: ndr-data
-      mountPath: /var/data
-      sizeGB: 1
     envVars:
       - key: PYTHON_VERSION
         value: "3.13.2"
@@ -19,8 +15,10 @@ services:
         value: "true"
       - key: MOCK_TMS_TENANT_ID
         value: local-demo
+      - key: LOCAL_DEMO_TMS_FIXTURE
+        value: backend/app/fixtures/demo_ndr_events.jsonl
       - key: NDR_DB_PATH
-        value: /var/data/ndr_agent.db
+        value: /tmp/ndr_agent.db
       - key: NDR_POLLING_ENABLED
         value: "false"
       - key: REMINDER_SCHEDULER_ENABLED

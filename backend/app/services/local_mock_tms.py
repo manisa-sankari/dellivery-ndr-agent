@@ -16,6 +16,7 @@ from app.services.credentials import CredentialError
 
 ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_FIXTURE_PATH = ROOT / "data" / "ndr_events.jsonl"
+DEFAULT_DEMO_FIXTURE_PATH = Path(__file__).resolve().parents[1] / "fixtures" / "demo_ndr_events.jsonl"
 LOCAL_MOCK_CREDENTIAL = "local-demo-mock"
 
 
@@ -32,7 +33,7 @@ class LocalMockCredentialProvider:
     def register(self, tenant_id: str, supplied_key: str | None) -> str:
         if tenant_id != self.tenant_id:
             raise CredentialError("local mock credentials are restricted to the demo tenant")
-        if supplied_key is not None:
+        if supplied_key is not None and supplied_key != LOCAL_MOCK_CREDENTIAL:
             raise CredentialError("client-supplied TMS credentials are not accepted in local-demo mode")
         return LOCAL_MOCK_CREDENTIAL
 
@@ -65,6 +66,7 @@ class LocalMockTMSAdapter(TMSClient):
         records: tuple[dict[str, Any], ...] | list[dict[str, Any]],
         *,
         write_store: WriteStore | None = None,
+        allow_empty: bool = False,
     ) -> None:
         self.write_store = write_store
         self._lock = threading.RLock()
@@ -89,8 +91,13 @@ class LocalMockTMSAdapter(TMSClient):
                 "customer": copy.deepcopy(record.get("customer", {})),
                 "address": copy.deepcopy(record.get("address", {})),
             }
-        if not self._records:
+        if not self._records and not allow_empty:
             raise ValueError("local mock TMS requires at least one fixture record with an AWB")
+
+    @classmethod
+    def empty(cls, *, write_store: WriteStore | None = None) -> LocalMockTMSAdapter:
+        """Return an empty mock TMS adapter when no fixture dataset is present."""
+        return cls((), write_store=write_store, allow_empty=True)
 
     @classmethod
     def from_jsonl(cls, path: str | Path = DEFAULT_FIXTURE_PATH) -> LocalMockTMSAdapter:
@@ -158,6 +165,24 @@ class LocalMockTMSAdapter(TMSClient):
         params = params or {}
         body = body or {}
         if method == "GET" and path == "/v1/ndr":
+            if "awb" not in params and ("page" in params or "per_page" in params):
+                status = str(params.get("status", "open"))
+                page = int(params.get("page", 1))
+                per_page = int(params.get("per_page", 50))
+                with self._lock:
+                    if status != "open":
+                        return {"data": [], "page": page, "per_page": per_page, "total": 0, "next_page": None}
+                    all_records = list(self._records.values())
+                    start = (page - 1) * per_page
+                    end = start + per_page
+                    items = copy.deepcopy(all_records[start:end])
+                    return {
+                        "data": items,
+                        "page": page,
+                        "per_page": per_page,
+                        "total": len(all_records),
+                        "next_page": page + 1 if end < len(all_records) else None,
+                    }
             awb = params.get("awb")
             if not isinstance(awb, str):
                 raise TMSError("local mock TMS requires an AWB lookup", 400)

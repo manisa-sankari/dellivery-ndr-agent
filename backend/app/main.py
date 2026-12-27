@@ -50,6 +50,7 @@ from app.services.customer_workflow import (
 from app.services.messaging import MessagingAdapter, RecordingMessagingAdapter
 from app.services.ndr_intake import NDRIntakeStore, NDRPollingService
 from app.services.local_mock_tms import (
+    DEFAULT_DEMO_FIXTURE_PATH,
     DEFAULT_FIXTURE_PATH,
     LocalMockCredentialProvider,
     LocalMockTMSAdapter,
@@ -269,9 +270,13 @@ def create_app(
         mock_tms_credentials = credential_provider or LocalMockCredentialProvider(mock_tenant_id)
         if local_mock_tms_adapter is None:
             fixture_path = Path(
-                os.getenv("LOCAL_DEMO_TMS_FIXTURE", str(DEFAULT_FIXTURE_PATH))
+                os.getenv("LOCAL_DEMO_TMS_FIXTURE", str(DEFAULT_DEMO_FIXTURE_PATH))
             )
-            local_mock_tms_adapter = LocalMockTMSAdapter.from_jsonl(fixture_path)
+            local_mock_tms_adapter = (
+                LocalMockTMSAdapter.from_jsonl(fixture_path)
+                if fixture_path.is_file()
+                else LocalMockTMSAdapter.empty()
+            )
     scheduler_value = os.getenv("REMINDER_SCHEDULER_ENABLED", "true").strip().lower()
     if scheduler_value not in {"true", "false", "1", "0", "yes", "no"}:
         raise ValueError("REMINDER_SCHEDULER_ENABLED must be a boolean")
@@ -467,6 +472,16 @@ def create_app(
                     interval_seconds=interval_seconds,
                 )
                 polling_service.start()
+            elif mock_tms_mode and local_mock_tms_adapter is not None and local_mock_tms_adapter._records:
+                tenant_ids = getattr(provider, "tenant_ids", ())
+                if tenant_ids:
+                    NDRPollingService(
+                        intake_store,
+                        active_orchestrator,
+                        provider,
+                        tenant_ids,
+                        client_factory=active_orchestrator._client_factory,
+                    ).poll_once()
             yield
         finally:
             try:
