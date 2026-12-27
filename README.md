@@ -409,3 +409,40 @@ python scripts\inspect_pilot_pack.py data\<pilot-pack>.zip
 ```
 
 Keep the pilot pack and any local SQLite databases in `data/` or outside the repo (git-ignored).
+
+## Render Deployment (Single Web Service, Mock TMS Mode)
+
+A single Render Web Service (`render.yaml`) builds the React frontend (`frontend/dist`) and serves both the SPA and FastAPI `/api/*` + `/health` endpoints on `0.0.0.0:$PORT` with same-origin requests (no Vite proxy or CORS needed).
+
+- **Build Command:**
+  `pip install -r backend/requirements.txt && npm --prefix frontend ci && npm --prefix frontend run build`
+- **Start Command:**
+  `uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port $PORT`
+- **Health Check Path:** `/health`
+- **Persistent Disk (Recommended):** Mount a Render Disk at `/var/data` (1 GB, requires Starter plan or higher) and set `NDR_DB_PATH=/var/data/ndr_agent.db`. Without a persistent disk, SQLite resets on deploys/restarts. Existing databases are never overwritten on startup.
+- **Required Environment Variables:**
+  - `APP_ENV=production`
+  - `MOCK_TMS_MODE=true` (enforces in-memory `LocalMockTMSAdapter` + `RecordingMessagingAdapter`; zero external TMS writes or real customer messages)
+  - `MOCK_TMS_TENANT_ID=local-demo`
+  - `NDR_DB_PATH=/var/data/ndr_agent.db`
+  - `NDR_POLLING_ENABLED=false`
+  - `REMINDER_SCHEDULER_ENABLED=false`
+  - `API_AUTH_ISSUER=dellivery-ndr-agent`
+  - `API_AUTH_AUDIENCE=dellivery-ndr-agent-api`
+  - `API_AUTH_SECRET=<32+ byte random secret>` (set in Render Dashboard, never commit)
+  - `CORS_ALLOW_ORIGINS=` (leave empty for same-origin; set only if hosting frontend separately)
+
+### Seed Pilot Data & Generate a Demo JWT Locally
+
+1. (Optional, one-time on persistent disk via Render Shell) Seed the 2,000 pilot NDR events into `/var/data/ndr_agent.db`:
+   ```bash
+   python scripts/ingest_local_demo.py --db-path /var/data/ndr_agent.db --apply
+   ```
+2. Generate a short-lived demo operator JWT **locally** (using the same `API_AUTH_SECRET` configured in Render; the backend never exposes a token-issuance endpoint):
+   ```powershell
+   $env:API_AUTH_SECRET = "<your-render-API_AUTH_SECRET>"
+   $env:MOCK_TMS_TENANT_ID = "local-demo"
+   $token = & .\.venv\Scripts\python.exe scripts\generate_demo_token.py --expires-in-seconds 3600
+   Set-Clipboard -Value $token
+   ```
+   Paste the token into the deployed dashboard's token input.

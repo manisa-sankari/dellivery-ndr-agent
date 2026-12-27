@@ -11,7 +11,9 @@ from typing import Literal
 
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from app.agent.orchestrator import NDROrchestrator
@@ -247,6 +249,29 @@ def create_app(
     polling_enabled = poll_enabled_value in {"true", "1", "yes"}
     if app_environment == "local_demo" and polling_enabled:
         raise ValueError("NDR polling must be disabled in local_demo mode")
+
+    mock_tms_value = os.getenv("MOCK_TMS_MODE", "false").strip().lower()
+    if mock_tms_value not in {"true", "false", "1", "0", "yes", "no"}:
+        raise ValueError("MOCK_TMS_MODE must be a boolean")
+    mock_tms_mode = app_environment == "production" and mock_tms_value in {"true", "1", "yes"}
+    mock_tms_credentials: LocalMockCredentialProvider | None = None
+    if mock_tms_mode:
+        if polling_enabled:
+            raise ValueError("NDR polling must be disabled when MOCK_TMS_MODE=true")
+        if messaging_adapter is not None and type(messaging_adapter) is not RecordingMessagingAdapter:
+            raise ValueError("MOCK_TMS_MODE requires the recording-only messaging adapter")
+        mock_tenant_id = os.getenv("MOCK_TMS_TENANT_ID", "demo").strip() or "demo"
+        if credential_provider is not None and not isinstance(
+            credential_provider,
+            LocalMockCredentialProvider,
+        ):
+            raise ValueError("MOCK_TMS_MODE requires LocalMockCredentialProvider")
+        mock_tms_credentials = credential_provider or LocalMockCredentialProvider(mock_tenant_id)
+        if local_mock_tms_adapter is None:
+            fixture_path = Path(
+                os.getenv("LOCAL_DEMO_TMS_FIXTURE", str(DEFAULT_FIXTURE_PATH))
+            )
+            local_mock_tms_adapter = LocalMockTMSAdapter.from_jsonl(fixture_path)
     scheduler_value = os.getenv("REMINDER_SCHEDULER_ENABLED", "true").strip().lower()
     if scheduler_value not in {"true", "false", "1", "0", "yes", "no"}:
         raise ValueError("REMINDER_SCHEDULER_ENABLED must be a boolean")
@@ -275,6 +300,10 @@ def create_app(
 
     def validate_credential_provider(provider: TMSCredentialProvider) -> None:
         if app_environment != "production":
+            return
+        if mock_tms_mode:
+            if not isinstance(provider, LocalMockCredentialProvider):
+                raise RuntimeError("MOCK_TMS_MODE requires LocalMockCredentialProvider")
             return
         if isinstance(provider, InMemoryCredentialProvider):
             raise RuntimeError("In-memory TMS credentials are not allowed in production")
@@ -341,6 +370,16 @@ def create_app(
                     lambda _: mock_adapter,
                     simulated=True,
                 )
+            elif mock_tms_mode:
+                if mock_tms_credentials is None or local_mock_tms_adapter is None:
+                    raise RuntimeError("mock TMS adapters were not initialized")
+                mock_adapter = local_mock_tms_adapter
+                orchestrator.credential_provider = mock_tms_credentials
+                mock_adapter.write_store = orchestrator.write_store
+                orchestrator.configure_client_factory(
+                    lambda _: mock_adapter,
+                    simulated=True,
+                )
             elif credential_provider is not None:
                 validate_credential_provider(credential_provider)
                 orchestrator.credential_provider = credential_provider
@@ -355,11 +394,15 @@ def create_app(
             active_orchestrator = orchestrator
             provider = active_orchestrator.credential_provider
         else:
-            provider = local_demo_credentials if app_environment == "local_demo" else credential_provider
-            if app_environment == "local_demo" and (
+            provider = (
+                local_demo_credentials
+                if app_environment == "local_demo"
+                else (mock_tms_credentials if mock_tms_mode else credential_provider)
+            )
+            if (app_environment == "local_demo" or mock_tms_mode) and (
                 provider is None or local_mock_tms_adapter is None
             ):
-                raise RuntimeError("local-demo adapters were not initialized")
+                raise RuntimeError("mock TMS adapters were not initialized")
             if provider is None:
                 provider = (
                     InMemoryCredentialProvider()
@@ -380,9 +423,9 @@ def create_app(
             active_orchestrator.reminder_response_timeout_seconds = (
                 reminder_response_timeout_seconds
             )
-            if app_environment == "local_demo":
+            if app_environment == "local_demo" or mock_tms_mode:
                 if local_mock_tms_adapter is None:
-                    raise RuntimeError("local-demo TMS adapter was not initialized")
+                    raise RuntimeError("mock TMS adapter was not initialized")
                 mock_adapter = local_mock_tms_adapter
                 mock_adapter.write_store = write_store
                 active_orchestrator.configure_client_factory(
@@ -439,6 +482,20 @@ def create_app(
                     write_store.close()
 
     application = FastAPI(title="Dellivery NDR Rescue Agent", lifespan=lifespan)
+
+    cors_origins = [
+        origin.strip()
+        for origin in os.getenv("CORS_ALLOW_ORIGINS", "").split(",")
+        if origin.strip()
+    ]
+    if cors_origins:
+        application.add_middleware(
+            CORSMiddleware,
+            allow_origins=cors_origins,
+            allow_credentials=False,
+            allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
+            allow_headers=["Authorization", "Content-Type", "Accept"],
+        )
 
     @application.middleware("http")
     async def enforce_local_demo_loopback(request: Request, call_next):
@@ -818,9 +875,13 @@ def create_app(
             record, replies = orch.start_conversation(
                 payload.awb,
                 (
-                    payload.tms_api_key.get_secret_value()
-                    if payload.tms_api_key is not None
-                    else None
+                    None
+                    if mock_tms_mode
+                    else (
+                        payload.tms_api_key.get_secret_value()
+                        if payload.tms_api_key is not None
+                        else None
+                    )
                 ),
                 tenant_id=tenant_id,
             )
@@ -853,6 +914,33 @@ def create_app(
         except TMSError as exc:
             raise _safe_tms_error(exc) from exc
         return EvalSendMessageResponse(messages=[EvalMessageText(text=m) for m in replies])
+
+    dist_dir = Path(
+        os.getenv(
+            "FRONTEND_DIST_DIR",
+            str(Path(__file__).resolve().parents[2] / "frontend" / "dist"),
+        )
+    )
+    if dist_dir.is_dir() and (dist_dir / "index.html").is_file():
+        assets_dir = dist_dir / "assets"
+        if assets_dir.is_dir():
+            application.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+        dist_root = dist_dir.resolve()
+        index_html = dist_root / "index.html"
+
+        @application.get("/{full_path:path}", include_in_schema=False)
+        def serve_spa(full_path: str):
+            if full_path == "api" or full_path.startswith("api/") or full_path == "health":
+                raise HTTPException(status_code=404, detail="not found")
+            if full_path:
+                candidate = (dist_root / full_path).resolve()
+                try:
+                    candidate.relative_to(dist_root)
+                except ValueError:
+                    raise HTTPException(status_code=404, detail="not found")
+                if candidate.is_file():
+                    return FileResponse(candidate)
+            return FileResponse(index_html)
 
     return application
 

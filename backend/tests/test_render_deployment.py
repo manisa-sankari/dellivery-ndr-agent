@@ -1,0 +1,89 @@
+"""Tests for Render single-service deployment: MOCK_TMS_MODE, CORS, and SPA serving."""
+from __future__ import annotations
+
+import time
+
+import jwt
+from fastapi.testclient import TestClient
+
+from app.integrations.tms_client import TMSClient
+from app.main import create_app
+
+
+def _prod_token(secret: str, tenant_id: str = "local-demo", roles: list[str] | None = None) -> str:
+    return jwt.encode(
+        {
+            "exp": int(time.time()) + 300,
+            "iss": "dellivery-ndr-agent",
+            "aud": "dellivery-ndr-agent-api",
+            "sub": "demo-operator",
+            "tenant_id": tenant_id,
+            "roles": roles if roles is not None else ["operator"],
+        },
+        secret,
+        algorithm="HS256",
+    )
+
+
+def test_production_mock_tms_mode_requires_prod_jwt_and_uses_no_network(tmp_path, monkeypatch):
+    secret = "render-prod-secret-at-least-32-bytes-long"
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("MOCK_TMS_MODE", "true")
+    monkeypatch.setenv("MOCK_TMS_TENANT_ID", "local-demo")
+    monkeypatch.setenv("NDR_POLLING_ENABLED", "false")
+    monkeypatch.setenv("REMINDER_SCHEDULER_ENABLED", "false")
+    monkeypatch.setenv("API_AUTH_SECRET", secret)
+    monkeypatch.setenv("CORS_ALLOW_ORIGINS", "https://example.onrender.com")
+
+    def forbidden_tms(*args, **kwargs):
+        raise AssertionError("real TMSClient must never be constructed in MOCK_TMS_MODE")
+
+    monkeypatch.setattr(TMSClient, "__init__", forbidden_tms)
+
+    dist_dir = tmp_path / "dist"
+    (dist_dir / "assets").mkdir(parents=True)
+    (dist_dir / "index.html").write_text("<html><body>NDR UI</body></html>", encoding="utf-8")
+    (dist_dir / "assets" / "app.js").write_text("console.log('ok');", encoding="utf-8")
+    monkeypatch.setenv("FRONTEND_DIST_DIR", str(dist_dir))
+
+    app = create_app(db_path=tmp_path / "render.db")
+    with TestClient(app) as client:
+        assert client.get("/health").json() == {"status": "ok"}
+
+        # SPA routes and static assets served; unknown /api routes stay 404
+        assert "NDR UI" in client.get("/").text
+        assert "NDR UI" in client.get("/queue").text
+        assert client.get("/assets/app.js").status_code == 200
+        assert client.get("/api/nonexistent").status_code == 404
+
+        # Unauthenticated or local_demo token rejected
+        assert client.get("/api/ops/metrics").status_code == 401
+        local_tok = jwt.encode(
+            {
+                "exp": int(time.time()) + 300,
+                "iss": "dellivery-ndr-agent",
+                "aud": "dellivery-ndr-agent-api",
+                "sub": "local-demo-operator",
+                "tenant_id": "local-demo",
+                "roles": ["operator"],
+                "token_use": "local_demo",
+            },
+            secret,
+            algorithm="HS256",
+        )
+        assert client.get("/api/ops/metrics", headers={"Authorization": f"Bearer {local_tok}"}).status_code == 401
+
+        # Valid production token works with simulated mock TMS
+        tok = _prod_token(secret)
+        headers = {"Authorization": f"Bearer {tok}", "Origin": "https://example.onrender.com"}
+        metrics = client.get("/api/ops/metrics", headers=headers)
+        assert metrics.status_code == 200
+        assert metrics.headers.get("access-control-allow-origin") == "https://example.onrender.com"
+
+        created = client.post(
+            "/api/eval/conversations",
+            json={"awb": "DLVSAMPLE100013", "tms_api_key": "ignored-placeholder"},
+            headers=headers,
+        )
+        assert created.status_code == 200
+        assert "LOCAL DEMO SIMULATION" in created.json()["messages"][0]["text"]
