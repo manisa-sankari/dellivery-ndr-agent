@@ -151,6 +151,7 @@ def _conversation_message_views(
             collected_data = json.loads(message["collected_data_json"])
         except (TypeError, ValueError):
             collected_data = {}
+        is_customer = message["role"] == "customer"
         messages.append(
             ConversationMessage(
                 role=message["role"],
@@ -163,7 +164,8 @@ def _conversation_message_views(
                     ),
                     landmark=collected_data.get("landmark"),
                     pincode=collected_data.get("pincode"),
-                    awb=message["awb"],
+                    mask_pincodes=is_customer,
+                    mask_spans=is_customer,
                 ),
                 created_at=message["created_at"],
                 delivery_status=message["delivery_status"],

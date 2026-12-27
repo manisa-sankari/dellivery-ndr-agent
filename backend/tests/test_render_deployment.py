@@ -268,6 +268,8 @@ def test_cod_not_ready_address_correction_requires_date_slot_and_confirmation_be
         created = client.post("/api/eval/conversations", json={"awb": "SYNTH-AWB-012"}, headers=headers)
         assert created.status_code == 200
         cid = created.json()["conversation_id"]
+        open_text = created.json()["messages"][0]["text"]
+        assert "SYNTH-AWB-012" in open_text and "[AWB]" not in open_text
 
         # Step 1: Request address correction
         r1 = client.post(
@@ -322,3 +324,13 @@ def test_cod_not_ready_address_correction_requires_date_slot_and_confirmation_be
             "address": "simulated_succeeded",
             "reattempt": "simulated_succeeded",
         }
+
+        # Verify initial greeting keeps actual AWB and address-collection prompts have no placeholders
+        agent_texts = [m["text"] for m in detail["messages"] if m["role"] == "agent"]
+        assert agent_texts
+        assert "SYNTH-AWB-012" in agent_texts[0]
+        assert "[AWB]" not in agent_texts[0]
+        # Address-collection prompt (agent_texts[1..4]) must never show [ADDRESS], [LANDMARK], or [PINCODE]
+        for text in agent_texts[:5]:
+            for placeholder in ("[AWB]", "[ADDRESS]", "[LANDMARK]", "[PINCODE]"):
+                assert placeholder not in text

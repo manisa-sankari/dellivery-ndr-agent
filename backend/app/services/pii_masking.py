@@ -31,13 +31,15 @@ def mask_pii(
     pincode: str | None = None,
     awb: str | None = None,
     mask_pincodes: bool = True,
+    mask_spans: bool = True,
 ) -> str:
     """Mask known PII patterns; this is not the external LLM privacy boundary."""
     masked = text
     if address_line1 and address_line1.strip():
         masked = re.sub(re.escape(address_line1.strip()), "[ADDRESS]", masked, flags=re.IGNORECASE)
-    masked = _ADDRESS_SPAN_RE.sub("[ADDRESS]", masked)
-    masked = _LANDMARK_SPAN_RE.sub("[LANDMARK]", masked)
+    if mask_spans:
+        masked = _ADDRESS_SPAN_RE.sub("[ADDRESS]", masked)
+        masked = _LANDMARK_SPAN_RE.sub("[LANDMARK]", masked)
     if landmark and landmark.strip():
         masked = re.sub(re.escape(landmark.strip()), "[LANDMARK]", masked, flags=re.IGNORECASE)
     masked = _PHONE_RE.sub("[PHONE]", masked)
