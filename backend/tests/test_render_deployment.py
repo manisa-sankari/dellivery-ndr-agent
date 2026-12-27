@@ -234,3 +234,91 @@ def test_render_synthetic_demo_end_to_end_flows(tmp_path, monkeypatch):
         assert "escalated" in r3.json()["messages"][0]["text"].lower()
         cases = client.get("/api/ops/cases?status=pending", headers=headers).json()["cases"]
         assert any(case["conversation_id"] == cid3 for case in cases)
+
+
+def test_cod_not_ready_address_correction_requires_date_slot_and_confirmation_before_writeback(
+    tmp_path, monkeypatch
+):
+    from datetime import datetime, timedelta
+    from app.integrations.tms_client import IST
+
+    secret = "render-prod-secret-at-least-32-bytes-long"
+    db_path = tmp_path / "cod_addr.db"
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("MOCK_TMS_MODE", "true")
+    monkeypatch.setenv("MOCK_TMS_TENANT_ID", "local-demo")
+    monkeypatch.setenv("NDR_POLLING_ENABLED", "false")
+    monkeypatch.setenv("REMINDER_SCHEDULER_ENABLED", "false")
+    monkeypatch.setenv("API_AUTH_SECRET", secret)
+    monkeypatch.delenv("LOCAL_DEMO_TMS_FIXTURE", raising=False)
+
+    today_ist = datetime.now(IST).date()
+    valid_day = today_ist + timedelta(days=1)
+    if valid_day.weekday() == 6:
+        valid_day += timedelta(days=1)
+
+    headers = {"Authorization": f"Bearer {_prod_token(secret)}"}
+    app = create_app(db_path=db_path)
+
+    with TestClient(app) as client:
+        adapter = app.state.local_mock_tms_adapter
+        write_store = app.state.orchestrator.write_store
+
+        # Start conversation on a COD_NOT_READY shipment (SYNTH-AWB-012 in synthetic fixture)
+        created = client.post("/api/eval/conversations", json={"awb": "SYNTH-AWB-012"}, headers=headers)
+        assert created.status_code == 200
+        cid = created.json()["conversation_id"]
+
+        # Step 1: Request address correction
+        r1 = client.post(
+            f"/api/eval/conversations/{cid}/messages",
+            json={"text": "I want to update my delivery address"},
+            headers=headers,
+        )
+        assert r1.status_code == 200
+        assert "updated" not in r1.json()["messages"][0]["text"].lower()
+
+        # Step 2: Provide line1, landmark, and pincode
+        client.post(f"/api/eval/conversations/{cid}/messages", json={"text": "Flat 12, Main Road"}, headers=headers)
+        client.post(f"/api/eval/conversations/{cid}/messages", json={"text": "near City Library"}, headers=headers)
+        r_pin = client.post(f"/api/eval/conversations/{cid}/messages", json={"text": "560038"}, headers=headers)
+        assert r_pin.status_code == 200
+        pin_reply = r_pin.json()["messages"][0]["text"].lower()
+        assert "updated" not in pin_reply
+        assert "date" in pin_reply and "slot" in pin_reply
+
+        # Must NOT have executed any TMS write or outbox entry yet
+        assert adapter.operation_log == ()
+        assert write_store.get_by_intent(f"{cid}:address", "SYNTH-AWB-012", "address") is None
+
+        # Step 3: Provide date and slot -> asks explicit confirmation, still zero writes
+        r_slot = client.post(
+            f"/api/eval/conversations/{cid}/messages",
+            json={"text": f"{valid_day.isoformat()} evening"},
+            headers=headers,
+        )
+        assert "confirm" in r_slot.json()["messages"][0]["text"].lower()
+        assert adapter.operation_log == ()
+
+        # Step 4: Explicit confirmation -> executes both address and reattempt writes
+        r_ok = client.post(f"/api/eval/conversations/{cid}/messages", json={"text": "Yes"}, headers=headers)
+        assert r_ok.status_code == 200
+        ok_text = r_ok.json()["messages"][0]["text"].lower()
+        assert "address" in ok_text and "re-attempt" in ok_text
+
+        assert [op["action"] for op in adapter.operation_log] == ["address", "reattempt"]
+        assert all(op["status"] == "succeeded" for op in adapter.operation_log)
+        assert adapter._shipments["SYNTH-AWB-012"]["address"]["pincode"] == "560038"
+        assert adapter._shipments["SYNTH-AWB-012"]["reattempt"]["date"] == valid_day.isoformat()
+
+        addr_outbox = write_store.get_by_intent(f"{cid}:address", "SYNTH-AWB-012", "address")
+        reattempt_outbox = write_store.get_by_intent(f"{cid}:reattempt", "SYNTH-AWB-012", "reattempt")
+        assert addr_outbox is not None and addr_outbox.write_status == "succeeded"
+        assert reattempt_outbox is not None and reattempt_outbox.write_status == "succeeded"
+
+        detail = client.get(f"/api/ops/conversations/{cid}", headers=headers).json()
+        assert detail["workflow_state"]["state"] == "RESOLVED"
+        assert detail["workflow_state"]["write_actions"] == {
+            "address": "simulated_succeeded",
+            "reattempt": "simulated_succeeded",
+        }
